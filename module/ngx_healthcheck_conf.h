@@ -1,0 +1,103 @@
+#ifndef NGX_HEALTHCHECK_CONF_H
+#define NGX_HEALTHCHECK_CONF_H
+
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_http.h>
+#include <ngx_http_upstream.h>
+#include <ngx_stream.h>
+#include <ngx_stream_upstream.h>
+#include <ngx_regex.h>
+#include <ngx_event_openssl.h>
+
+#define NGX_HEALTHCHECK_PROTO_UNSET     0
+#define NGX_HEALTHCHECK_PROTO_UDP       1
+#define NGX_HEALTHCHECK_PROTO_TCP       2
+#define NGX_HEALTHCHECK_PROTO_TLS       3
+#define NGX_HEALTHCHECK_PROTO_HTTP      4
+#define NGX_HEALTHCHECK_PROTO_HTTPS     5
+#define NGX_HEALTHCHECK_PROTO_GRPC      6
+#define NGX_HEALTHCHECK_PROTO_GRPCS     7
+
+
+#define NGX_HEALTHCHECK_CMP_PE          0   /* present     */
+#define NGX_HEALTHCHECK_CMP_NP          1   /* not present */
+#define NGX_HEALTHCHECK_CMP_EQ          2   /* equal       */
+#define NGX_HEALTHCHECK_CMP_NE          3   /* not equal   */
+#define NGX_HEALTHCHECK_CMP_LK          4   /* like        */
+#define NGX_HEALTHCHECK_CMP_NL          5   /* not like    */
+
+typedef struct ngx_healthcheck_http_match_s {
+    ngx_str_t     name;
+    ngx_array_t   stat_codes_min;
+    ngx_array_t   stat_codes_max;
+    ngx_array_t   stat_codes_not;
+    ngx_array_t   head_names;
+    ngx_array_t   head_vals;
+    ngx_array_t   head_cmp;
+    ngx_array_t   body_vals;
+    ngx_array_t   body_cmp;
+    ngx_array_t   variables;
+} ngx_healthcheck_http_match_t;
+
+typedef struct ngx_healthcheck_http_hc_s {
+    ngx_uint_t    type;
+    ngx_msec_t    interval;
+    ngx_msec_t    jitter;
+    ngx_uint_t    fails;
+    ngx_uint_t    passes;
+    ngx_uint_t    mandatory;
+    ngx_uint_t    persistent;
+    ngx_uint_t    port;
+    ngx_str_t     match_name;
+    ngx_str_t     uri;
+    ngx_msec_t    keepalive;
+
+    ngx_healthcheck_http_match_t *match;
+    ngx_http_upstream_srv_conf_t *upstream;
+    ngx_http_core_loc_conf_t     *clc;
+} ngx_healthcheck_http_hc_t;
+
+typedef struct ngx_healthcheck_http_main_s {
+    ngx_array_t   healthchecks;
+    ngx_array_t   matches;
+    ngx_array_t   reqmngs;
+    ngx_ssl_t     ssl;
+} ngx_healthcheck_http_main_t;
+
+
+
+typedef struct ngx_healthcheck_stream_match_s {
+    ngx_str_t     name;
+    ngx_str_t     send;
+    ngx_array_t   expect;
+    ngx_array_t   expect_cmp;
+} ngx_healthcheck_stream_match_t;
+
+
+typedef struct ngx_healthcheck_stream_hc_s {
+    ngx_uint_t    type;
+    ngx_msec_t    interval;
+    ngx_msec_t    jitter;
+    ngx_uint_t    fails;
+    ngx_uint_t    passes;
+    ngx_uint_t    mandatory;
+    ngx_uint_t    persistent;
+    ngx_uint_t    port;
+    ngx_str_t     match_name;
+    ngx_str_t     upstream_name;
+
+    ngx_healthcheck_stream_match_t *match;
+    ngx_stream_upstream_srv_conf_t *upstream;
+    ngx_stream_core_srv_conf_t     *csc;
+} ngx_healthcheck_stream_hc_t;
+
+typedef struct ngx_healthcheck_stream_main_s {
+    ngx_array_t   healthchecks;
+    ngx_array_t   matches;
+    ngx_array_t   reqmngs;
+    ngx_ssl_t     ssl;
+} ngx_healthcheck_stream_main_t;
+
+
+#endif
