@@ -1,0 +1,29 @@
+ngx_addon_name=ngx_healthcheck_module
+
+# List of all source .c files separated by space
+HEALTHCHECK_SRCS="$ngx_addon_dir/ngx_healthcheck_conf.c \
+                  $ngx_addon_dir/ngx_healthcheck_module.c \
+                  $ngx_addon_dir/ngx_healthcheck_shm.c \
+                  $ngx_addon_dir/ngx_healthcheck_requests.c"
+
+if [ -n "$ngx_module_link" ]; then
+    # --- DYNAMIC MODULE BUILD ---
+
+    # 1. Compile and register the HTTP component
+    ngx_module_type=HTTP
+    ngx_module_name=ngx_http_healthcheck_module
+    ngx_module_srcs="$HEALTHCHECK_SRCS"
+    . auto/module
+
+    # 2. Compile and register the STREAM component
+    ngx_module_type=STREAM
+    ngx_module_name=ngx_stream_healthcheck_module
+    ngx_module_srcs="$HEALTHCHECK_SRCS"
+    . auto/module
+
+else
+    # --- STATIC MODULE BUILD ---
+    HTTP_MODULES="$HTTP_MODULES ngx_http_healthcheck_module"
+    STREAM_MODULES="$STREAM_MODULES ngx_stream_healthcheck_module"
+    NGX_ADDON_SRCS="$NGX_ADDON_SRCS $HEALTHCHECK_SRCS"
+fi
