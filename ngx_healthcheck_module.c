@@ -3,27 +3,15 @@
 #include <ngx_http.h>
 #include <ngx_stream.h>
 
-/*
- * Health Check Module: HTTP + Stream (Minimal version)
- * Compatible with nginx 1.27+
- */
 
-/* ==================== FORWARD DECLARATIONS ==================== */
+/* ==================== HTTP MODULE ==================== */
 
-extern ngx_module_t ngx_http_healthcheck_module;
-extern ngx_module_t ngx_stream_healthcheck_module;
-
-/* ==================== HTTP HEALTHCHECK MODULE ==================== */
-
-/* Empty HTTP configuration structure */
 typedef struct {
     char dummy;
 } ngx_http_healthcheck_conf_t;
 
-/* HTTP command (directive) handler */
 static char *ngx_http_healthcheck_directive(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 
-/* HTTP commands (directives) */
 static ngx_command_t ngx_http_healthcheck_commands[] = {
     { ngx_string("health_check"),
       NGX_HTTP_LOC_CONF | NGX_CONF_NOARGS,
@@ -34,7 +22,9 @@ static ngx_command_t ngx_http_healthcheck_commands[] = {
     ngx_null_command
 };
 
-/* Empty HTTP context functions */
+/*
+ *  HTTP context handlers
+ */
 static ngx_int_t ngx_http_healthcheck_preconfiguration(ngx_conf_t *cf)
 {
     return NGX_OK;
@@ -96,7 +86,9 @@ static char *ngx_http_healthcheck_merge_loc_conf(ngx_conf_t *cf, void *parent, v
     return NGX_CONF_OK;
 }
 
-/* HTTP module context */
+/*
+ * HTTP context
+ */
 static ngx_http_module_t ngx_http_healthcheck_module_ctx = {
     ngx_http_healthcheck_preconfiguration,      /* preconfiguration */
     ngx_http_healthcheck_postconfiguration,     /* postconfiguration */
@@ -110,15 +102,13 @@ static ngx_http_module_t ngx_http_healthcheck_module_ctx = {
 
 /* ==================== STREAM HEALTHCHECK MODULE ==================== */
 
-/* Empty Stream configuration structure */
+
 typedef struct {
     char dummy;
 } ngx_stream_healthcheck_conf_t;
 
-/* Stream command (directive) handler */
 static char *ngx_stream_healthcheck_directive(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 
-/* Stream commands (directives) */
 static ngx_command_t ngx_stream_healthcheck_commands[] = {
     { ngx_string("health_check"),
       NGX_STREAM_SRV_CONF | NGX_CONF_NOARGS,
@@ -129,7 +119,9 @@ static ngx_command_t ngx_stream_healthcheck_commands[] = {
     ngx_null_command
 };
 
-/* Empty Stream context functions */
+/*
+ * Stream context handlers
+ */
 static ngx_int_t ngx_stream_healthcheck_preconfiguration(ngx_conf_t *cf)
 {
     return NGX_OK;
@@ -174,7 +166,9 @@ static char *ngx_stream_healthcheck_merge_srv_conf(ngx_conf_t *cf, void *parent,
     return NGX_CONF_OK;
 }
 
-/* Stream module context */
+/*
+ * STREAM context
+ */
 static ngx_stream_module_t ngx_stream_healthcheck_module_ctx = {
     ngx_stream_healthcheck_preconfiguration,    /* preconfiguration */
     ngx_stream_healthcheck_postconfiguration,   /* postconfiguration */
