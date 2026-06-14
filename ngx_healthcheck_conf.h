@@ -3,6 +3,14 @@
 
 #include <ngx_core.h>
 
+#define NGX_HEALTHCHECK_CMP_PE  0   /* present     */
+#define NGX_HEALTHCHECK_CMP_NP  1   /* not present */
+#define NGX_HEALTHCHECK_CMP_EQ  2   /* equal       */
+#define NGX_HEALTHCHECK_CMP_NE  3   /* not equal   */
+#define NGX_HEALTHCHECK_CMP_LK  4   /* like        */
+#define NGX_HEALTHCHECK_CMP_NL  5   /* not like    */
+
+
 typedef struct ngx_healthcheck_http_hc_s {
 
 } ngx_healthcheck_http_hc_t;
