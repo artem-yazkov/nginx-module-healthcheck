@@ -49,4 +49,39 @@ typedef struct ngx_healthcheck_http_main_s {
     ngx_array_t matches;
 } ngx_healthcheck_http_main_t;
 
+
+
+
+typedef struct ngx_healthcheck_stream_srv_s {
+    ngx_uint_t is_present;
+    ngx_msec_t interval;
+    ngx_msec_t jitter;
+    ngx_uint_t fails;
+    ngx_uint_t passes;
+    ngx_uint_t mandatory;
+    ngx_uint_t persistent;
+    ngx_str_t  match;
+    ngx_uint_t port;
+    ngx_str_t  type;
+} ngx_healthcheck_stream_srv_t;
+
+typedef struct ngx_healthcheck_stream_match_s {
+    ngx_str_t   name;
+    ngx_str_t   send;
+    ngx_array_t expect;
+    ngx_array_t expect_cmp;
+} ngx_healthcheck_stream_match_t;
+
+typedef struct ngx_healthcheck_stream_hc_s {
+    ngx_stream_core_srv_conf_t     *srv_core;
+    ngx_healthcheck_stream_match_t *match;
+    ngx_healthcheck_stream_srv_t   *opts;
+} ngx_healthcheck_stream_hc_t;
+
+typedef struct ngx_healthcheck_stream_main_s {
+    ngx_array_t healthchecks;
+    ngx_array_t matches;
+} ngx_healthcheck_stream_main_t;
+
+
 #endif
