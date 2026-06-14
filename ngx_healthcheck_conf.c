@@ -70,13 +70,6 @@ static void _hc_http_location_info(ngx_conf_t *cf, ngx_http_core_loc_conf_t *loc
             ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> location '%V': no pass", &loc->name);
         }
     }
-
-    //ngx_http_proxy_loc_conf_t
-
-
-    //void *plc =  ngx_http_conf_get_module_loc_conf(cf, ngx_http_proxy_module);
-    //ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> location '%V': proxy - %p", &loc->name, plc);
-
 }
 
 /*
@@ -89,13 +82,33 @@ static ngx_int_t _hc_http_preconfiguration(ngx_conf_t *cf)
 
 static ngx_int_t _hc_http_postconfiguration(ngx_conf_t *cf)
 {
-    ngx_healthcheck_http_main_t *hmc = ngx_http_conf_get_module_main_conf(cf, ngx_http_healthcheck_module);
+    ngx_healthcheck_http_main_t *mc = ngx_http_conf_get_module_main_conf(cf, ngx_http_healthcheck_module);
+
+    for (ngx_uint_t ihc = 0; ihc < mc->healthchecks.nelts; ihc ++) {
+        ngx_healthcheck_http_hc_t *hcc = &(((ngx_healthcheck_http_hc_t *)mc->healthchecks.elts)[ihc]);
+        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> health check location: \"%V\", match block: \"%V\"",
+                      &hcc->loc_core->name, hcc->match ? &hcc->match->name : &(ngx_str_t )ngx_string("(no match)"));
+
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0, "    -> "
+                           "interval: %M, jitter: %M, fails: %ui, passes: %ui, uri: \"%V\", mandatory: %ui, persitent: %ui, match: \"%V\", "
+                           "port: %ui, type: \"%V\", keepalive_time: %M",
+                           hcc->opts->interval,
+                           hcc->opts->jitter,
+                           hcc->opts->fails,
+                           hcc->opts->passes,
+                           &hcc->opts->uri,
+                           hcc->opts->mandatory,
+                           hcc->opts->persistent,
+                           &hcc->opts->match,
+                           hcc->opts->port,
+                           &hcc->opts->type,
+                           hcc->opts->keepalive);
+    }
 
     const char *cmp_names[6] = { " ", "!", "=", "!=", "~", "!~" };
 
-
-    for (ngx_uint_t imatch = 0; imatch < hmc->matches.nelts; imatch ++) {
-        ngx_healthcheck_http_match_t *match = &(((ngx_healthcheck_http_match_t *)hmc->matches.elts)[imatch]);
+    for (ngx_uint_t imatch = 0; imatch < mc->matches.nelts; imatch ++) {
+        ngx_healthcheck_http_match_t *match = &(((ngx_healthcheck_http_match_t *)mc->matches.elts)[imatch]);
         ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> match block %ui: \"%V\"", imatch, &match->name);
 
         for (ngx_uint_t istat = 0; istat < match->stat_codes_min.nelts; istat++) {
@@ -226,28 +239,67 @@ static ngx_int_t _hc_http_postconfiguration(ngx_conf_t *cf)
 
 static void *_hc_http_create_main_conf(ngx_conf_t *cf)
 {
-    ngx_healthcheck_http_main_t *mcf = ngx_pcalloc(cf->pool, sizeof(ngx_healthcheck_http_main_t));
-    if (!mcf) {
+    ngx_healthcheck_http_main_t *mc = ngx_pcalloc(cf->pool, sizeof(ngx_healthcheck_http_main_t));
+    if (!mc) {
         ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "ngx_pcalloc allocation failed");
         return NULL;
     }
-    ngx_array_init(&mcf->matches, cf->pool, 4, sizeof(ngx_healthcheck_http_match_t));
-    return mcf;
+    ngx_array_init(&mc->healthchecks, cf->pool, 4, sizeof(ngx_healthcheck_http_hc_t));
+    ngx_array_init(&mc->matches,      cf->pool, 4, sizeof(ngx_healthcheck_http_match_t));
+
+    return mc;
 }
 
 static void *_hc_http_create_loc_conf(ngx_conf_t *cf)
 {
-    ngx_healthcheck_http_loc_t *lcf = ngx_pcalloc(cf->pool, sizeof(ngx_healthcheck_http_loc_t));
-    if (!lcf) {
+    ngx_healthcheck_http_loc_t *lc = ngx_pcalloc(cf->pool, sizeof(ngx_healthcheck_http_loc_t));
+    if (!lc) {
         ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "ngx_pcalloc allocation failed");
         return NULL;
     }
-    lcf->health_check = NULL;
-    return lcf;
+    *lc = (ngx_healthcheck_http_loc_t) {
+        .is_present = 0,
+        .interval   = 5000,
+        .jitter     = 0,
+        .fails      = 1,
+        .passes     = 1,
+        .uri        = ngx_string("/"),
+        .mandatory  = 0,
+        .persistent = 0,
+        .match      = ngx_null_string,
+        .port       = NGX_CONF_UNSET_UINT,
+        .type       = ngx_null_string,
+        .keepalive  = 0
+    };
+    return lc;
 }
 
 static char *_hc_http_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 {
+    ngx_healthcheck_http_main_t  *mc = ngx_http_conf_get_module_main_conf(cf, ngx_http_healthcheck_module);
+    ngx_http_core_loc_conf_t    *clc = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+    ngx_healthcheck_http_loc_t   *lc = child;
+
+    if (lc->is_present) {
+        ngx_healthcheck_http_hc_t *hcc = ngx_array_push(&mc->healthchecks);
+        if (!hcc) {
+            return "memory allocation error on merge_loc_conf processing";
+        }
+        *hcc = (ngx_healthcheck_http_hc_t) { .loc_core = clc, .opts = lc };
+        if (lc->match.len) {
+            ngx_uint_t imatch = 0;
+            for (; imatch < mc->matches.nelts; imatch ++) {
+                ngx_healthcheck_http_match_t *match = &(((ngx_healthcheck_http_match_t *)mc->matches.elts)[imatch]);
+                if (!ngx_strcmp_str(&match->name, &lc->match)) {
+                    hcc->match    = match;
+                    break;
+                }
+            }
+            if (imatch == mc->matches.nelts) {
+                return "\"match\" argument present, but no according match block found";
+            }
+        }
+    }
     return NGX_CONF_OK;
 }
 
@@ -258,8 +310,78 @@ static char *_hc_http_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 static char *
 _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
-    ngx_conf_log_error(NGX_LOG_WARN, cf, 0, "health_check");
+    ngx_healthcheck_http_loc_t *lc = conf;
 
+    ngx_str_t *params = cf->args->elts;
+    ngx_uint_t nelts = cf->args->nelts;
+
+    for (ngx_uint_t iarg = 1; iarg < nelts; iarg++) {
+        ngx_str_t key = ngx_null_string;
+        ngx_str_t val = ngx_null_string;
+        char     *eqptr = NULL;
+
+        if ((eqptr = strchr((char *)params[iarg].data, '='))) {
+            key = (ngx_str_t) {
+                .len = eqptr - (char *)params[iarg].data,
+                .data = params[iarg].data
+            };
+            val = (ngx_str_t) {
+                .len = params[iarg].len - key.len - 1,
+                .data = (u_char *) eqptr + 1
+            };
+        } else {
+            key = params[iarg];
+        }
+
+        if (!ngx_strcmp_ntchar(&key, "interval") && val.len) {
+            if ((lc->interval = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
+                return "unexpected value for \"interval\" argument";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "jitter") && val.len) {
+            if ((lc->jitter = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
+                return "unexpected value for \"jitter\" argument";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "fails") && val.len) {
+            if ((lc->fails = ngx_atoi(val.data, val.len)) == (ngx_msec_t) NGX_ERROR) {
+                return "unexpected value for \"fails\" argument";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "passes") && val.len) {
+            if ((lc->passes = ngx_atoi(val.data, val.len)) == (ngx_msec_t) NGX_ERROR) {
+                return "unexpected value for \"passes\" argument";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "uri") && val.len) {
+            if (ngx_strdup_ntchar(cf->pool, &lc->uri, (char *)val.data) == NGX_ERROR) {
+                return "memory allocation error while \"uri\" directive processing";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "mandatory") && !val.len) {
+            lc->mandatory = 1;
+
+        } else if (!ngx_strcmp_ntchar(&key, "persistent") && !val.len) {
+            lc->persistent = 1;
+
+        } else if (!ngx_strcmp_ntchar(&key, "match") && val.len) {
+            if (ngx_strdup_ntchar(cf->pool, &lc->match, (char *)val.data) == NGX_ERROR) {
+                return "memory allocation error while \"match\" directive processing";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "port") && val.len) {
+            if ((lc->port = ngx_atoi(val.data, val.len)) == (ngx_msec_t) NGX_ERROR) {
+                return "unexpected value for \"port\" argument";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "type") && val.len) {
+            if (ngx_strdup_ntchar(cf->pool, &lc->type, (char *)val.data) == NGX_ERROR) {
+                return "memory allocation error while \"type\" directive processing";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "keepalive_time") && val.len) {
+            if ((lc->keepalive = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
+                return "unexpected value for \"keepalive_time\" argument";
+            }
+        } else {
+            static char errbuf[64];
+            ngx_snprintf((u_char *)errbuf, sizeof(errbuf), "unexpected argument: %s", (char *)params[iarg].data);
+            return errbuf;
+        }
+    }
+    lc->is_present = 1;
     return NGX_CONF_OK;
 }
 
@@ -287,8 +409,6 @@ _hc_http_directive_match_status(ngx_conf_t *cf, ngx_healthcheck_http_match_t *co
         if ((scanned < 1) || (vlmin > 999) || (vlmax > 999) || (vlmin > vlmax)) {
             return "unexpected arguments for \"status\" directive";
         }
-        //ngx_conf_log_error(NGX_LOG_WARN, cf, 0, "match.status:: [%ui]: raw: \"%V\", flnot: %ui, scanned: %ui, vlmin: %ui, vlmax: %ui",
-        //        iarg,  &params[iarg], flnot, scanned, vlmin, vlmax);
 
         ngx_uint_t *pvlmin = ngx_array_push(&conf->stat_codes_min);
         ngx_uint_t *pvlmax = ngx_array_push(&conf->stat_codes_max);
@@ -482,7 +602,7 @@ ngx_command_t ngx_healthcheck_conf_http_directives[] = {
     { ngx_string("health_check"),
       NGX_HTTP_LOC_CONF | NGX_CONF_1MORE,
       _hc_http_directive_health_check,
-      0,
+      NGX_HTTP_LOC_CONF_OFFSET,
       0,
       NULL },
     { ngx_string("match"),

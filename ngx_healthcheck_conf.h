@@ -10,13 +10,19 @@
 #define NGX_HEALTHCHECK_CMP_LK  4   /* like        */
 #define NGX_HEALTHCHECK_CMP_NL  5   /* not like    */
 
-
-typedef struct ngx_healthcheck_http_hc_s {
-
-} ngx_healthcheck_http_hc_t;
-
 typedef struct ngx_healthcheck_http_loc_s {
-    ngx_healthcheck_http_hc_t *health_check;
+    ngx_uint_t is_present;
+    ngx_msec_t interval;
+    ngx_msec_t jitter;
+    ngx_uint_t fails;
+    ngx_uint_t passes;
+    ngx_str_t  uri;
+    ngx_uint_t mandatory;
+    ngx_uint_t persistent;
+    ngx_str_t  match;
+    ngx_uint_t port;
+    ngx_str_t  type;
+    ngx_msec_t keepalive;
 } ngx_healthcheck_http_loc_t;
 
 typedef struct ngx_healthcheck_http_match_s {
@@ -32,7 +38,14 @@ typedef struct ngx_healthcheck_http_match_s {
     ngx_array_t variables;
 } ngx_healthcheck_http_match_t;
 
+typedef struct ngx_healthcheck_http_hc_s {
+    ngx_http_core_loc_conf_t     *loc_core;
+    ngx_healthcheck_http_match_t *match;
+    ngx_healthcheck_http_loc_t   *opts;
+} ngx_healthcheck_http_hc_t;
+
 typedef struct ngx_healthcheck_http_main_s {
+    ngx_array_t healthchecks;
     ngx_array_t matches;
 } ngx_healthcheck_http_main_t;
 
