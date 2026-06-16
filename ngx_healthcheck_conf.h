@@ -1,7 +1,18 @@
-#ifndef HGX_HEALTHCHECK_CONF_H
-#define HGX_HEALTHCHECK_CONF_H
+#ifndef NGX_HEALTHCHECK_CONF_H
+#define NGX_HEALTHCHECK_CONF_H
 
+#include <ngx_config.h>
 #include <ngx_core.h>
+#include <ngx_http.h>
+#include <ngx_stream.h>
+
+#define NGX_HEALTHCHECK_PROTO_UNSET     0
+#define NGX_HEALTHCHECK_PROTO_HTTP      1
+#define NGX_HEALTHCHECK_PROTO_HTTPS     2
+#define NGX_HEALTHCHECK_PROTO_TCP       3
+#define NGX_HEALTHCHECK_PROTO_TLS       4
+#define NGX_HEALTHCHECK_PROTO_UDP       5
+
 
 #define NGX_HEALTHCHECK_CMP_PE  0   /* present     */
 #define NGX_HEALTHCHECK_CMP_NP  1   /* not present */
@@ -10,8 +21,10 @@
 #define NGX_HEALTHCHECK_CMP_LK  4   /* like        */
 #define NGX_HEALTHCHECK_CMP_NL  5   /* not like    */
 
+
 typedef struct ngx_healthcheck_http_loc_s {
     ngx_uint_t is_present;
+    ngx_uint_t proto;
     ngx_msec_t interval;
     ngx_msec_t jitter;
     ngx_uint_t fails;
@@ -40,6 +53,7 @@ typedef struct ngx_healthcheck_http_match_s {
 
 typedef struct ngx_healthcheck_http_hc_s {
     ngx_http_core_loc_conf_t     *loc_core;
+    ngx_http_upstream_conf_t     *upstream;
     ngx_healthcheck_http_match_t *match;
     ngx_healthcheck_http_loc_t   *opts;
 } ngx_healthcheck_http_hc_t;
@@ -47,6 +61,7 @@ typedef struct ngx_healthcheck_http_hc_s {
 typedef struct ngx_healthcheck_http_main_s {
     ngx_array_t healthchecks;
     ngx_array_t matches;
+    ngx_array_t reqmngs;
 } ngx_healthcheck_http_main_t;
 
 
@@ -54,6 +69,7 @@ typedef struct ngx_healthcheck_http_main_s {
 
 typedef struct ngx_healthcheck_stream_srv_s {
     ngx_uint_t is_present;
+    ngx_uint_t proto;
     ngx_msec_t interval;
     ngx_msec_t jitter;
     ngx_uint_t fails;

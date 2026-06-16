@@ -1,9 +1,3 @@
-#include <ngx_config.h>
-#include <ngx_core.h>
-#include <ngx_http.h>
-#include <ngx_http_upstream.h>
-#include <ngx_stream.h>
-
 #include "ngx_healthcheck_conf.h"
 
 
@@ -94,7 +88,7 @@ static ngx_int_t _hc_http_postconfiguration(ngx_conf_t *cf)
                       &hcc->loc_core->name, hcc->match ? &hcc->match->name : &(ngx_str_t )ngx_string("(no match)"));
 
         ngx_conf_log_error(NGX_LOG_WARN, cf, 0, "    -> "
-                           "interval: %M, jitter: %M, fails: %ui, passes: %ui, uri: \"%V\", mandatory: %ui, persitent: %ui, match: \"%V\", "
+                           "interval: %M, jitter: %M, fails: %ui, passes: %ui, uri: \"%V\", mandatory: %ui, persistent: %ui, match: \"%V\", "
                            "port: %ui, type: \"%V\", keepalive_time: %M",
                            hcc->opts->interval,
                            hcc->opts->jitter,
@@ -248,9 +242,13 @@ static void *_hc_http_create_main_conf(ngx_conf_t *cf)
         ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "ngx_pcalloc allocation failed");
         return NULL;
     }
-    ngx_array_init(&mc->healthchecks, cf->pool, 4, sizeof(ngx_healthcheck_http_hc_t));
-    ngx_array_init(&mc->matches,      cf->pool, 4, sizeof(ngx_healthcheck_http_match_t));
+    ngx_int_t rh = ngx_array_init(&mc->healthchecks, cf->pool, 4, sizeof(ngx_healthcheck_http_hc_t));
+    ngx_int_t rm = ngx_array_init(&mc->matches,      cf->pool, 4, sizeof(ngx_healthcheck_http_match_t));
 
+    if ((rh != NGX_OK) || (rm != NGX_OK)) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "ngx_array_init failed");
+        return NULL;
+    }
     return mc;
 }
 
@@ -282,6 +280,7 @@ static char *_hc_http_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 {
     ngx_healthcheck_http_main_t  *mc = ngx_http_conf_get_module_main_conf(cf, ngx_http_healthcheck_module);
     ngx_http_core_loc_conf_t    *clc = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+    ngx_http_upstream_conf_t    *plc = ngx_http_conf_get_module_loc_conf(cf, ngx_http_proxy_module);
     ngx_healthcheck_http_loc_t   *lc = child;
 
     if (lc->is_present) {
@@ -289,7 +288,10 @@ static char *_hc_http_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
         if (!hcc) {
             return "memory allocation error on merge_loc_conf processing";
         }
-        *hcc = (ngx_healthcheck_http_hc_t) { .loc_core = clc, .opts = lc };
+        if (!plc || !plc->upstream || !plc->upstream->servers) {
+            return "require \"proxy_pass\" configured with some upstream block";
+        }
+        *hcc = (ngx_healthcheck_http_hc_t) { .loc_core = clc, .upstream = plc, .opts = lc };
         if (lc->match.len) {
             ngx_uint_t imatch = 0;
             for (; imatch < mc->matches.nelts; imatch ++) {
@@ -300,7 +302,7 @@ static char *_hc_http_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
                 }
             }
             if (imatch == mc->matches.nelts) {
-                return "\"match\" argument present, but no according match block found";
+                return "\"match\" argument present, but according match block not found";
             }
         }
     }
@@ -655,7 +657,7 @@ static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
                       hcc->match ? &hcc->match->name : &(ngx_str_t )ngx_string("(no match)"));
 
         ngx_conf_log_error(NGX_LOG_WARN, cf, 0, "    -> "
-                           "interval: %M, jitter: %M, fails: %ui, passes: %ui, mandatory: %ui, persitent: %ui, match: \"%V\", "
+                           "interval: %M, jitter: %M, fails: %ui, passes: %ui, mandatory: %ui, persistent: %ui, match: \"%V\", "
                            "port: %ui, type: \"%V\"",
                            hcc->opts->interval,
                            hcc->opts->jitter,

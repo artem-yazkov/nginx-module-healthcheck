@@ -1,0 +1,33 @@
+#ifndef NGX_HEALTHCHECK_REQUESTS_H
+#define NGX_HEALTHCHECK_REQUESTS_H
+
+#include "ngx_healthcheck_conf.h"
+
+#define NGX_HEALTHCHECK_REQMNG_RESUME_Q      0  /* quit    */
+#define NGX_HEALTHCHECK_REQMNG_RESUME_W      1  /* wait    */
+#define NGX_HEALTHCHECK_REQMNG_RESUME_R      2  /* request */
+
+typedef struct ngx_healthcheck_reqmng_info_s {
+
+} ngx_healthcheck_reqmng_info_t;
+
+typedef ngx_int_t (* ngx_healthcheck_reqmng_handler_t) (ngx_healthcheck_reqmng_info_t *info, ngx_uint_t *resume, void *data);
+
+typedef struct ngx_healthcheck_reqmng_conf_s {
+    ngx_cycle_t                       *cycle;
+    ngx_uint_t                         proto_type;
+    ngx_addr_t                        *addr;
+    ngx_healthcheck_http_hc_t         *hc_http;
+    ngx_healthcheck_stream_hc_t       *hc_stream;
+    ngx_healthcheck_reqmng_handler_t  *handler;
+    void                              *data;
+} ngx_healthcheck_reqmng_conf_t;
+
+typedef struct ngx_healthcheck_reqmng_s ngx_healthcheck_reqmng_t;
+
+ngx_int_t ngx_healthcheck_reqmng_init(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_reqmng_conf_t *conf);
+
+ngx_int_t ngx_healthcheck_reqmng_destroy(ngx_healthcheck_reqmng_t *reqmng);
+
+
+#endif

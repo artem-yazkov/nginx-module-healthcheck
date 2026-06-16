@@ -1,15 +1,10 @@
-#include <ngx_config.h>
-#include <ngx_core.h>
-#include <ngx_http.h>
-#include <ngx_stream.h>
+#include "ngx_healthcheck_conf.h"
+#include "ngx_healthcheck_requests.h"
 
 
 
-
-
-
-
-
+ngx_module_t ngx_http_healthcheck_module;
+ngx_module_t ngx_stream_healthcheck_module;
 
 /* ==================== HTTP MODULE CALLBACKS ==================== */
 
@@ -28,6 +23,24 @@ ngx_http_healthcheck_init_module(ngx_cycle_t *cycle)
 static ngx_int_t
 ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
 {
+    ngx_healthcheck_http_main_t  *mc = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_healthcheck_module);
+
+    ngx_int_t rr = ngx_array_init(&mc->reqmngs, cycle->pool, 16, sizeof(ngx_healthcheck_reqmng_t *));
+    if (rr != NGX_OK) {
+        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "ngx_array_init failed");
+        return NGX_ERROR;
+    }
+    ngx_healthcheck_reqmng_t **reqmng = ngx_array_push(&mc->reqmngs);
+    if (!reqmng) {
+        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "memory allocation error on ngx_http_healthcheck_init_process processing");
+    }
+
+    ngx_healthcheck_reqmng_conf_t reqmng_conf = {
+        .cycle = cycle
+    };
+    if (ngx_healthcheck_reqmng_init(reqmng, &reqmng_conf) != NGX_OK) {
+        return NGX_ERROR;
+    }
     return NGX_OK;
 }
 
