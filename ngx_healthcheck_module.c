@@ -30,14 +30,21 @@ ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
         ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "ngx_array_init failed");
         return NGX_ERROR;
     }
+
+
+    ngx_url_t *url = ngx_pcalloc(cycle->pool, sizeof(ngx_url_t));
+    url->url = (ngx_str_t) ngx_string("127.0.0.1:9090");
+    ngx_parse_url(cycle->pool, url);
+
+    ngx_healthcheck_reqmng_conf_t reqmng_conf = {
+        .cycle = cycle,
+        .addr  = &url->addrs[0]
+    };
+
     ngx_healthcheck_reqmng_t **reqmng = ngx_array_push(&mc->reqmngs);
     if (!reqmng) {
         ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "memory allocation error on ngx_http_healthcheck_init_process processing");
     }
-
-    ngx_healthcheck_reqmng_conf_t reqmng_conf = {
-        .cycle = cycle
-    };
     if (ngx_healthcheck_reqmng_init(reqmng, &reqmng_conf) != NGX_OK) {
         return NGX_ERROR;
     }
