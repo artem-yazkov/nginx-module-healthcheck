@@ -5,21 +5,24 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 #include <ngx_stream.h>
+#include <ngx_event_openssl.h>
 
 #define NGX_HEALTHCHECK_PROTO_UNSET     0
-#define NGX_HEALTHCHECK_PROTO_HTTP      1
-#define NGX_HEALTHCHECK_PROTO_HTTPS     2
-#define NGX_HEALTHCHECK_PROTO_TCP       3
-#define NGX_HEALTHCHECK_PROTO_TLS       4
-#define NGX_HEALTHCHECK_PROTO_UDP       5
+#define NGX_HEALTHCHECK_PROTO_UDP       1
+#define NGX_HEALTHCHECK_PROTO_TCP       2
+#define NGX_HEALTHCHECK_PROTO_TLS       3
+#define NGX_HEALTHCHECK_PROTO_HTTP      4
+#define NGX_HEALTHCHECK_PROTO_HTTPS     5
+#define NGX_HEALTHCHECK_PROTO_GRPC      6
+#define NGX_HEALTHCHECK_PROTO_GRPCS     7
 
 
-#define NGX_HEALTHCHECK_CMP_PE  0   /* present     */
-#define NGX_HEALTHCHECK_CMP_NP  1   /* not present */
-#define NGX_HEALTHCHECK_CMP_EQ  2   /* equal       */
-#define NGX_HEALTHCHECK_CMP_NE  3   /* not equal   */
-#define NGX_HEALTHCHECK_CMP_LK  4   /* like        */
-#define NGX_HEALTHCHECK_CMP_NL  5   /* not like    */
+#define NGX_HEALTHCHECK_CMP_PE          0   /* present     */
+#define NGX_HEALTHCHECK_CMP_NP          1   /* not present */
+#define NGX_HEALTHCHECK_CMP_EQ          2   /* equal       */
+#define NGX_HEALTHCHECK_CMP_NE          3   /* not equal   */
+#define NGX_HEALTHCHECK_CMP_LK          4   /* like        */
+#define NGX_HEALTHCHECK_CMP_NL          5   /* not like    */
 
 
 typedef struct ngx_healthcheck_http_loc_s {
@@ -62,6 +65,7 @@ typedef struct ngx_healthcheck_http_main_s {
     ngx_array_t healthchecks;
     ngx_array_t matches;
     ngx_array_t reqmngs;
+    ngx_ssl_t   ssl;
 } ngx_healthcheck_http_main_t;
 
 

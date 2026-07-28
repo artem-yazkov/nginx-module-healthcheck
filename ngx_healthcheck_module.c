@@ -23,7 +23,13 @@ ngx_http_healthcheck_init_module(ngx_cycle_t *cycle)
 static ngx_int_t
 ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
 {
-    ngx_healthcheck_http_main_t  *mc = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_healthcheck_module);
+    ngx_healthcheck_http_main_t *mc = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_healthcheck_module);
+
+    if (ngx_ssl_create(&mc->ssl, NGX_SSL_TLSv1_2 | NGX_SSL_TLSv1_3, NULL) != NGX_OK) {
+        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "ngx_http_healthcheck_init_process:: ngx_ssl_create() failed");
+        return NGX_ERROR;
+    }
+    SSL_CTX_set_verify(mc->ssl.ctx, SSL_VERIFY_NONE, NULL);
 
     ngx_int_t rr = ngx_array_init(&mc->reqmngs, cycle->pool, 16, sizeof(ngx_healthcheck_reqmng_t *));
     if (rr != NGX_OK) {
@@ -31,14 +37,10 @@ ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
         return NGX_ERROR;
     }
 
-
-    ngx_url_t *url = ngx_pcalloc(cycle->pool, sizeof(ngx_url_t));
-    url->url = (ngx_str_t) ngx_string("127.0.0.1:9090");
-    ngx_parse_url(cycle->pool, url);
-
     ngx_healthcheck_reqmng_conf_t reqmng_conf = {
-        .cycle = cycle,
-        .addr  = &url->addrs[0]
+        .cycle       = cycle,
+        .ssl         = &mc->ssl,
+        .module_type = NGX_HTTP_MODULE
     };
 
     ngx_healthcheck_reqmng_t **reqmng = ngx_array_push(&mc->reqmngs);
@@ -66,6 +68,9 @@ ngx_http_healthcheck_exit_thread(ngx_cycle_t *cycle)
 static void
 ngx_http_healthcheck_exit_process(ngx_cycle_t *cycle)
 {
+    ngx_healthcheck_http_main_t *mc = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_healthcheck_module);
+    ngx_ssl_cleanup_ctx(&mc->ssl);
+
     return;
 }
 

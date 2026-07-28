@@ -9,9 +9,7 @@ struct ngx_healthcheck_reqmng_s {
     ngx_buf_t                    *recv_buf;
 };
 
-
-
-/* =========== REQUEST TCP ============ */
+/* ================ TCP/TLS ================== */
 
 #define REQTCP_DATA_INIT_SIZE    1024
 #define REQTCP_DATA_MAX_SIZE    ( 256 * 1024)
@@ -34,13 +32,17 @@ struct reqtcp_ctx_s {
     reqtcp_complete_fn      on_complete;
 
     ngx_peer_connection_t   conn;
+    ngx_ssl_t              *ssl;
     ngx_pool_t             *pool;
     ngx_log_t              *log;
 };
 
-static ngx_int_t reqtcp_preinit(reqtcp_ctx_t **ctx, ngx_healthcheck_reqmng_t *reqmng);
-static ngx_int_t reqtcp_start  (reqtcp_ctx_t  *ctx);
-//static ngx_int_t reqtcp_cancel (reqtcp_ctx_t  *ctx);
+static ngx_int_t  reqtcp_preinit(reqtcp_ctx_t **ctx, ngx_healthcheck_reqmng_t *reqmng);
+static ngx_int_t  reqtcp_start  (reqtcp_ctx_t  *ctx);
+static ngx_int_t  reqtcp_cancel (reqtcp_ctx_t  *ctx);
+
+static ngx_int_t _reqtcp_ssl_init(reqtcp_ctx_t *ctx);
+static void      _reqtcp_ssl_handshake_on_complete(ngx_connection_t *c);
 
 static void      _reqtcp_on_write (ngx_event_t  *wev);
 static void      _reqtcp_on_read  (ngx_event_t  *rev);
@@ -107,16 +109,86 @@ reqtcp_start(reqtcp_ctx_t *ctx)
     ngx_add_timer(ctx->conn.connection->write, ctx->tmout_conn);
     ngx_add_timer(ctx->conn.connection->read,  ctx->tmout_conn);
 
+    if (ctx->ssl) {
+        if (rc == NGX_OK) {
+            if (_reqtcp_ssl_init(ctx) != NGX_OK) {
+                _reqtcp_finalize(ctx, NGX_ERROR);
+                return NGX_ERROR;
+            }
+        }
+        return NGX_OK;
+    }
+
     if (rc == NGX_OK) {
         _reqtcp_on_write(ctx->conn.connection->write);
     }
     return NGX_OK;
 }
 
-//static ngx_int_t
-//reqtcp_cancel(reqtcp_ctx_t  *ctx) {
-//    return NGX_OK;
-//}
+static ngx_int_t
+reqtcp_cancel(reqtcp_ctx_t *ctx)
+{
+    return NGX_OK;
+}
+
+static ngx_int_t
+_reqtcp_ssl_init(reqtcp_ctx_t *ctx)
+{
+    ngx_connection_t  *c = ctx->conn.connection;
+
+    if (ngx_ssl_create_connection(ctx->ssl, c,
+                                  NGX_SSL_BUFFER | NGX_SSL_CLIENT) != NGX_OK)  {
+        ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                      "_reqtcp_ssl_init:: ngx_ssl_create_connection failed");
+        return NGX_ERROR;
+    }
+    if (ctx->addr.name.len > 0) {
+        if (SSL_set_tlsext_host_name(c->ssl->connection,
+                                     (char *) ctx->addr.name.data) == 0) {
+            ngx_ssl_error(NGX_LOG_ERR, ctx->log, 0,
+                          "_reqtcp_ssl_init:: SNI check on \"%V\" was failed", &ctx->addr.name);
+            return NGX_ERROR;
+        }
+    }
+
+    ngx_int_t rc = ngx_ssl_handshake(c);
+
+    if (rc == NGX_AGAIN) {
+        c->ssl->handler = _reqtcp_ssl_handshake_on_complete;
+        return NGX_OK;
+
+    } else if (rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                      "_reqtcp_ssl_init:: handshake failed with %V", ctx->conn.name);
+        return NGX_ERROR;
+    } else {
+        _reqtcp_ssl_handshake_on_complete(c);
+        return NGX_OK;
+    }
+}
+
+static void
+_reqtcp_ssl_handshake_on_complete(ngx_connection_t *c)
+{
+    reqtcp_ctx_t *ctx = c->data;
+
+    if (!c->ssl->handshaked) {
+        ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                      "_reqtcp_ssl_handshake_on_complete:: failed with %V", ctx->conn.name);
+        _reqtcp_finalize(ctx, NGX_ERROR);
+        return;
+    }
+
+    c->write->handler = _reqtcp_on_write;
+    c->read->handler  = _reqtcp_on_read;
+
+    if (c->write->timer_set) {
+        ngx_del_timer(c->write);
+    }
+    ngx_add_timer(c->write, ctx->tmout_send);
+
+    _reqtcp_on_write(c->write);
+}
 
 static void
 _reqtcp_on_write(ngx_event_t  *wev)
@@ -129,6 +201,18 @@ _reqtcp_on_write(ngx_event_t  *wev)
                       "_reqtcp_on_write:: connect/send timeout to %V", ctx->conn.name);
         _reqtcp_finalize(ctx, NGX_ETIMEDOUT);
         return;
+    }
+
+    if (ctx->ssl) {
+        if (!c->ssl) {
+            if (_reqtcp_ssl_init(ctx) != NGX_OK) {
+                _reqtcp_finalize(ctx, NGX_ERROR);
+            }
+            return;
+        }
+        if (!c->ssl->handshaked) {
+            return;
+        }
     }
 
     ssize_t size = ctx->send_data->last - ctx->send_data->pos;
@@ -169,7 +253,6 @@ _reqtcp_on_write(ngx_event_t  *wev)
 static void
 _reqtcp_on_read(ngx_event_t  *rev)
 {
-
     ngx_connection_t  *c = rev->data;
     reqtcp_ctx_t      *ctx = c->data;
 
@@ -268,6 +351,8 @@ _reqtcp_finalize(reqtcp_ctx_t *ctx, ngx_int_t rc)
     }
 }
 
+/* ================ Common Management ================== */
+
 
 static void _reqmng_tcp_on_complete(reqtcp_ctx_t *ctx)
 {
@@ -292,8 +377,8 @@ _reqmng_tcp_on_time(ngx_event_t *tev)
         _reqtcp_finalize(rt_ctx, NGX_ERROR);
         goto add_timer;
     }
-
-    static const char *addr = "127.0.0.1:9090";
+    rt_ctx->ssl  = rm_ctx->conf.ssl;
+    static const char *addr = "127.0.0.1:4443";
     if (ngx_parse_addr_port(rt_ctx->pool, &rt_ctx->addr, (u_char *)addr, ngx_strlen(addr)) != NGX_OK) {
 
         ngx_log_error(NGX_LOG_ERR, rt_ctx->log, 0,
@@ -304,7 +389,7 @@ _reqmng_tcp_on_time(ngx_event_t *tev)
     rt_ctx->addr.name.data = (u_char *)addr;
     rt_ctx->addr.name.len  = ngx_strlen(addr);
 
-    static const char *send_data = "request string to TCP server";
+    static const char *send_data = "request string to TLS server";
     if ((rt_ctx->send_data = ngx_create_temp_buf(rt_ctx->pool, ngx_strlen(send_data))) == NULL) {
 
         ngx_log_error(NGX_LOG_ERR, rt_ctx->log, 0,
@@ -346,6 +431,7 @@ ngx_healthcheck_reqmng_init(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
 ngx_int_t
 ngx_healthcheck_reqmng_destroy(ngx_healthcheck_reqmng_t *reqmng)
 {
+    reqtcp_cancel(NULL);
     return NGX_OK;
 }
 
