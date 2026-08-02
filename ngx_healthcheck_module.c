@@ -37,11 +37,46 @@ ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
         return NGX_ERROR;
     }
 
+    /* ============ */
+
     ngx_healthcheck_reqmng_conf_t reqmng_conf = {
         .cycle       = cycle,
         .ssl         = &mc->ssl,
-        .module_type = NGX_HTTP_MODULE
+        .module_type = NGX_HTTP_MODULE,
+        .proto_type  = NGX_HEALTHCHECK_PROTO_TLS
     };
+    char *addr = NULL;
+    switch (reqmng_conf.proto_type) {
+        case NGX_HEALTHCHECK_PROTO_TCP:
+            addr = "127.0.0.1:9090";    break;
+        case NGX_HEALTHCHECK_PROTO_TLS:
+            addr = "127.0.0.1:4443";    break;
+        case NGX_HEALTHCHECK_PROTO_HTTP:
+            addr = "127.0.0.1:8080";    break;
+        case NGX_HEALTHCHECK_PROTO_HTTPS:
+            addr = "127.0.0.1:8443";    break;
+        case NGX_HEALTHCHECK_PROTO_GRPC:
+            addr = "127.0.0.1:50051";   break;
+        case NGX_HEALTHCHECK_PROTO_GRPCS:
+            addr = "127.0.0.1:50053";   break;
+        default:
+            return NGX_ERROR;
+    }
+    if ((reqmng_conf.addr = ngx_pcalloc(cycle->pool, sizeof(ngx_addr_t))) == NULL) {
+        ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+                      "ngx_http_healthcheck_init_process:: can't allocate addr structure on cycle pool");
+        return NGX_ERROR;
+    }
+    if (ngx_parse_addr_port(cycle->pool, reqmng_conf.addr, (u_char *)addr, ngx_strlen(addr)) != NGX_OK) {
+
+        ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+                      "_reqmng_tcp_on_time:: can't create ngx addr structure from %s", addr);
+        return NGX_ERROR;
+    }
+    reqmng_conf.addr->name.data = (u_char *)addr;
+    reqmng_conf.addr->name.len  = ngx_strlen(addr);
+
+    /* ============ */
 
     ngx_healthcheck_reqmng_t **reqmng = ngx_array_push(&mc->reqmngs);
     if (!reqmng) {

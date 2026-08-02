@@ -7,25 +7,26 @@
 #define NGX_HEALTHCHECK_REQMNG_RESUME_W      1  /* wait    */
 #define NGX_HEALTHCHECK_REQMNG_RESUME_R      2  /* request */
 
-typedef struct ngx_healthcheck_reqmng_info_s {
+typedef struct ngx_healthcheck_reqmng_s ngx_healthcheck_reqmng_t;
 
+typedef struct ngx_healthcheck_reqmng_info_s {
+    ngx_healthcheck_reqmng_t *reqmng;
+    ngx_int_t                *result;
+    void                     *u_data;
 } ngx_healthcheck_reqmng_info_t;
 
 typedef ngx_int_t (*ngx_healthcheck_reqmng_on_complete_t) (ngx_healthcheck_reqmng_info_t *info,
-                                                           ngx_uint_t *resume,
-                                                           void *u_data);
+                                                           ngx_uint_t *resume);
 
 typedef struct ngx_healthcheck_reqmng_conf_s {
-    ngx_cycle_t                          *cycle;
-    ngx_ssl_t                            *ssl;
     ngx_uint_t                            module_type;
     ngx_uint_t                            proto_type;
     ngx_addr_t                           *addr;
+    ngx_cycle_t                          *cycle;
+    ngx_ssl_t                            *ssl;
     ngx_healthcheck_reqmng_on_complete_t *on_complete;
     void                                 *u_data;
 } ngx_healthcheck_reqmng_conf_t;
-
-typedef struct ngx_healthcheck_reqmng_s ngx_healthcheck_reqmng_t;
 
 ngx_int_t ngx_healthcheck_reqmng_init(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_reqmng_conf_t *conf);
 
