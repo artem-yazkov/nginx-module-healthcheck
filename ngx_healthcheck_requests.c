@@ -11,7 +11,7 @@ typedef struct req_ctx_s {
     ngx_buf_t              *recv_data;
 
     ngx_int_t               result;
-    req_complete_fn        on_complete;
+    req_complete_fn         on_complete;
 } req_ctx_t;
 
 typedef size_t (*reqmng_generator_fn)(reqmng_ctx_t *ctx, u_char *data, size_t size);
@@ -441,6 +441,22 @@ _reqmng_grpc_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 }
 
 static void
+_reqmng_on_complete(reqmng_ctx_t *ctx)
+{
+    if (ctx->on_complete) {
+        ngx_healthcheck_reqmng_info_t info = {
+            .module_type = ctx->module_type,
+            .proto_type  = ctx->proto_type,
+            .addr        = ctx->addr,
+            .reqmng      = ctx,
+            .result      = ctx->req_ctx.result,
+            .u_data      = ctx->u_data
+        };
+        ctx->on_complete(&info);
+    }
+}
+
+static void
 _reqmng_udp_on_complete(reqmng_ctx_t *ctx)
 {
     if (ctx->req_ctx.result == NGX_OK && ctx->req_ctx.recv_data) {
@@ -448,9 +464,11 @@ _reqmng_udp_on_complete(reqmng_ctx_t *ctx)
 
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_udp_on_complete:: %V -> %uz bytes: \"%*s\"",
                       &ctx->addr->name, len, len, ctx->req_ctx.recv_data->pos);
+        _reqmng_on_complete(ctx);
     } else {
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_udp_on_complete:: %V failed, result=%i",
                       &ctx->addr->name, ctx->req_ctx.result);
+        _reqmng_on_complete(ctx);
     }
 }
 
@@ -462,9 +480,11 @@ _reqmng_tcp_on_complete(reqmng_ctx_t *ctx)
 
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_tcp_on_complete:: %V -> %uz bytes: \"%*s\"",
                       &ctx->addr->name, len, len, ctx->req_ctx.recv_data->pos);
+        _reqmng_on_complete(ctx);
     } else {
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_tcp_on_complete:: %V failed, result=%i",
                       &ctx->addr->name, ctx->req_ctx.result);
+        _reqmng_on_complete(ctx);
     }
 }
 
@@ -521,10 +541,13 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
             ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
                           "_reqmng_http_on_complete:: unexpected HTTP response from \"%V\": \"%*s\"",
                           &ctx->addr->name, len, buf->pos);
+            ctx->req_ctx.result = NGX_ERROR;
         }
+        _reqmng_on_complete(ctx);
     } else {
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete:: %V failed, result=%i",
                       &ctx->addr->name, ctx->req_ctx.result);
+        _reqmng_on_complete(ctx);
     }
 }
 
@@ -589,9 +612,12 @@ _reqmng_grpc_on_complete(reqmng_ctx_t *ctx)
         }
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_grpc_on_complete:: grpc serving: %i", serving);
 
+        ctx->req_ctx.result = serving == 1 ? NGX_OK : NGX_ERROR;
+        _reqmng_on_complete(ctx);
     } else {
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_grpc_on_complete:: %V failed, result=%i",
                       &ctx->addr->name, ctx->req_ctx.result);
+        _reqmng_on_complete(ctx);
     }
 }
 

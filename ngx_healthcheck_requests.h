@@ -10,13 +10,15 @@
 typedef struct ngx_healthcheck_reqmng_s ngx_healthcheck_reqmng_t;
 
 typedef struct ngx_healthcheck_reqmng_info_s {
+    ngx_uint_t                module_type;
+    ngx_uint_t                proto_type;
+    ngx_addr_t               *addr;
     ngx_healthcheck_reqmng_t *reqmng;
-    ngx_int_t                *result;
+    ngx_int_t                 result;
     void                     *u_data;
 } ngx_healthcheck_reqmng_info_t;
 
-typedef ngx_int_t (*ngx_healthcheck_reqmng_on_complete_t) (ngx_healthcheck_reqmng_info_t *info,
-                                                           ngx_uint_t *resume);
+typedef ngx_int_t (*ngx_healthcheck_reqmng_on_complete_t) (ngx_healthcheck_reqmng_info_t *info);
 
 typedef struct ngx_healthcheck_reqmng_conf_s {
     ngx_uint_t                            module_type;
