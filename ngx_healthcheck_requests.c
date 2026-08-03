@@ -35,7 +35,7 @@ struct ngx_healthcheck_reqmng_s {
     ngx_regex_t                          *regex_h1_header;
     req_ctx_t                             req_ctx;
 
-    ngx_healthcheck_reqmng_on_complete_t *on_complete;
+    ngx_healthcheck_reqmng_on_complete_f  on_complete;
     void                                 *u_data;
 };
 

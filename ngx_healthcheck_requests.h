@@ -18,7 +18,7 @@ typedef struct ngx_healthcheck_reqmng_info_s {
     void                     *u_data;
 } ngx_healthcheck_reqmng_info_t;
 
-typedef ngx_int_t (*ngx_healthcheck_reqmng_on_complete_t) (ngx_healthcheck_reqmng_info_t *info);
+typedef ngx_int_t (*ngx_healthcheck_reqmng_on_complete_f) (ngx_healthcheck_reqmng_info_t *info);
 
 typedef struct ngx_healthcheck_reqmng_conf_s {
     ngx_uint_t                            module_type;
@@ -26,7 +26,7 @@ typedef struct ngx_healthcheck_reqmng_conf_s {
     ngx_addr_t                           *addr;
     ngx_cycle_t                          *cycle;
     ngx_ssl_t                            *ssl;
-    ngx_healthcheck_reqmng_on_complete_t *on_complete;
+    ngx_healthcheck_reqmng_on_complete_f  on_complete;
     void                                 *u_data;
 } ngx_healthcheck_reqmng_conf_t;
 
