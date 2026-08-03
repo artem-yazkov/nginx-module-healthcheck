@@ -5,6 +5,7 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 #include <ngx_stream.h>
+#include <ngx_regex.h>
 #include <ngx_event_openssl.h>
 
 #define NGX_HEALTHCHECK_PROTO_UNSET     0

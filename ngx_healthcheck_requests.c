@@ -31,7 +31,10 @@ struct ngx_healthcheck_reqmng_s {
     ngx_msec_t                            tmout_write;
     ngx_msec_t                            tmout_read;
 
+    ngx_regex_t                          *regex_h1_status;
+    ngx_regex_t                          *regex_h1_header;
     reqtcp_ctx_t                          reqtcp;
+
     ngx_healthcheck_reqmng_on_complete_t *on_complete;
     void                                 *u_data;
 };
@@ -303,7 +306,10 @@ _reqtcp_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
         return;
     }
     ctx->reqtcp.result = rc;
-
+    if ((ctx->reqtcp.result == NGX_OK) &&
+        (!ctx->reqtcp.recv_data || (ctx->reqtcp.recv_data->last == ctx->reqtcp.recv_data->pos))) {
+        ctx->reqtcp.result = NGX_DECLINED;
+    }
     if (ctx->reqtcp.conn.connection) {
         ngx_close_connection(ctx->reqtcp.conn.connection);
         ctx->reqtcp.conn.connection = NULL;
@@ -333,11 +339,10 @@ static size_t
 _reqmng_http_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 {
     const char *req_data = ""
-        "GET /api/health HTTP/1.1"                  "\n"
-        "Host: www.example.com"                     "\n"
-        "User-Agent: nginx-health-check"            "\n"
-        "Authorization: Basic dXNlcjpwYXNzd29yZAo=" "\n"
-        "Connection: close"                         "\n";
+        "GET /api/health HTTP/1.1"                  "\r\n"
+        "Host: 127.0.0.1"                           "\r\n"
+        "User-Agent: nginx-o3-healthcheck"          "\r\n"
+        "Connection: close"                         "\r\n\r\n";
     if (data && size) {
         (void) ngx_cpymem(data, req_data, ngx_min(ngx_strlen(req_data), size));
         return ngx_min(ngx_strlen(req_data), size);
@@ -356,7 +361,7 @@ _reqmng_grpc_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
         ":authority: backend.example.com:50051" "\n"
         "content-type: application/grpc"        "\n"
         "te: trailers"                          "\n"
-        "user-agent: nginx-health-check"        "\n"
+        "user-agent: nginx-healthcheck"         "\n"
         "\n"
         "DATA frame"                            "\n"
         "00 00 00 00 00"                        "\n";
@@ -384,11 +389,57 @@ _reqmng_tcp_on_complete(reqmng_ctx_t *ctx)
 static void
 _reqmng_http_on_complete(reqmng_ctx_t *ctx)
 {
-    if (ctx->reqtcp.result == NGX_OK && ctx->reqtcp.recv_data) {
-        size_t len = ctx->reqtcp.recv_data->last - ctx->reqtcp.recv_data->pos;
+    ngx_buf_t *buf = ctx->reqtcp.recv_data;
 
-        ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete:: %V -> %uz bytes: \"%*s\"",
-                      &ctx->addr->name, len, len, ctx->reqtcp.recv_data->pos);
+    if (ctx->reqtcp.result == NGX_OK) {
+        ngx_uint_t iline = 0;
+        u_char *pos = buf->pos;
+        u_char *tok = NULL;
+        for (; (tok = ngx_strlcasestrn(pos, buf->last, (u_char *)"\r\n", 2 - 1)); iline++) {
+            ngx_str_t line = { .len = tok - pos, .data = pos };
+            pos = tok + 2;
+
+            if ((iline == 0) && line.len) {
+                int caps[12];
+                ngx_int_t rc = ngx_regex_exec(ctx->regex_h1_status, &line, caps, 12);
+
+                if (rc == 4) {
+                    ngx_str_t version = { .data = line.data + caps[2], .len = (size_t)(caps[3] - caps[2]) };
+                    ngx_str_t code =    { .data = line.data + caps[4], .len = (size_t)(caps[5] - caps[4]) };
+                    ngx_str_t reason =  { .data = line.data + caps[6], .len = (size_t)(caps[7] - caps[6]) };
+                    ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                                  "_reqmng_http_on_complete:: version: \"%V\", code: \"%V\", reason: \"%V\"",
+                                  &version, &code, &reason);
+                } else {
+                    tok = NULL;
+                    break;
+                }
+            } else if (line.len) {
+                int caps[9];
+                ngx_int_t rc = ngx_regex_exec(ctx->regex_h1_header, &line, caps, 9);
+
+                if (rc == 3) {
+                    ngx_str_t name  = { .data = line.data + caps[2], .len = (size_t)(caps[3] - caps[2]) };
+                    ngx_str_t value = { .data = line.data + caps[4], .len = (size_t)(caps[5] - caps[4]) };
+                    ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                                  "_reqmng_http_on_complete:: header name: \"%V\", header value: \"%V\"",
+                                  &name, &value);
+                } else {
+                    tok = NULL;
+                    break;
+                }
+            } else {
+                ngx_str_t line = { .len = buf->last - pos, .data = pos };
+                ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete:: body: \"%V\"", &line);
+                break;
+            }
+        }
+        if (!tok) {
+            size_t len = buf->last - buf->pos;
+            ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                          "_reqmng_http_on_complete:: unexpected HTTP response from \"%V\": \"%*s\"",
+                          &ctx->addr->name, len, buf->pos);
+        }
     } else {
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete:: %V failed, result=%i",
                       &ctx->addr->name, ctx->reqtcp.result);
@@ -453,8 +504,9 @@ ngx_healthcheck_reqmng_init(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
         .module_type = conf->module_type,
         .proto_type  = conf->proto_type,
         .addr        = conf->addr,
-        .ssl         = conf->ssl,
+        .pool        = conf->cycle->pool,
         .log         = conf->cycle->log,
+        .ssl         = conf->ssl,
         .tmout_intv  = 2000,
         .tmout_conn  = 1000,
         .tmout_write = 200,
@@ -493,7 +545,28 @@ ngx_healthcheck_reqmng_init(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
         default:
             return NGX_ERROR;
     }
-    ngx_add_timer(&(*reqmng)->timer_wait, 2000);
+
+    ngx_regex_compile_t rc = (ngx_regex_compile_t) {
+        .pool = (*reqmng)->pool,
+        .options = NGX_REGEX_CASELESS,
+    };
+    rc.pattern = (ngx_str_t) ngx_string("^HTTP/([0-9.]+) ([0-9]{3}) (.*)$");
+    if (ngx_regex_compile(&rc) != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, (*reqmng)->log, 0,
+                      "ngx_healthcheck_reqmng_init:: can't compile regex pattern: \"%V\"", &rc.err);
+        return NGX_ERROR;
+    }
+    (*reqmng)->regex_h1_status = rc.regex;
+
+    rc.pattern = (ngx_str_t) ngx_string("^([^:]+):[ ]*(.*)$");
+    if (ngx_regex_compile(&rc) != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, (*reqmng)->log, 0,
+                      "ngx_healthcheck_reqmng_init:: can't compile regex pattern: \"%V\"", &rc.err);
+        return NGX_ERROR;
+    }
+    (*reqmng)->regex_h1_header = rc.regex;
+
+    ngx_add_timer(&(*reqmng)->timer_wait, (*reqmng)->tmout_intv);
 
     return NGX_OK;
 }
