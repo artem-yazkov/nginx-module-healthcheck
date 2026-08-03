@@ -225,9 +225,13 @@ _reqtcp_on_read(ngx_event_t  *rev)
     reqmng_ctx_t      *ctx = c->data;
 
     if (rev->timedout) {
-        ngx_log_error(NGX_LOG_ERR, rev->log, NGX_ETIMEDOUT,
-                      "_reqtcp_on_read:: read timeout from %V", ctx->reqtcp.conn.name);
-        _reqtcp_finalize(ctx, NGX_ETIMEDOUT);
+        if (!ctx->reqtcp.recv_data || ctx->reqtcp.recv_data->last == ctx->reqtcp.recv_data->end) {
+            ngx_log_error(NGX_LOG_ERR, rev->log, NGX_ETIMEDOUT,
+                          "_reqtcp_on_read:: read timeout from %V", ctx->reqtcp.conn.name);
+            _reqtcp_finalize(ctx, NGX_ETIMEDOUT);
+        } else {
+            _reqtcp_finalize(ctx, NGX_OK);
+        }
         return;
     }
 
@@ -328,48 +332,98 @@ static size_t
 _reqmng_tcp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 {
     const char *req_data = "TCP Request";
-    if (data && size) {
-        (void) ngx_cpymem(data, req_data, ngx_min(ngx_strlen(req_data), size));
-        return ngx_min(ngx_strlen(req_data), size);
+    size_t req_data_len = ngx_strlen(req_data);
+
+    if (data && (size >= req_data_len)) {
+        (void) ngx_cpymem(data, req_data, req_data_len);
     }
-    return ngx_strlen(req_data);
+    return req_data_len;
 }
 
 static size_t
 _reqmng_http_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 {
-    const char *req_data = ""
+    char *req_data = ""
         "GET /api/health HTTP/1.1"                  "\r\n"
         "Host: 127.0.0.1"                           "\r\n"
-        "User-Agent: nginx-o3-healthcheck"          "\r\n"
+        "User-Agent: nginx-healthcheck"             "\r\n"
         "Connection: close"                         "\r\n\r\n";
-    if (data && size) {
-        (void) ngx_cpymem(data, req_data, ngx_min(ngx_strlen(req_data), size));
-        return ngx_min(ngx_strlen(req_data), size);
+    size_t req_data_len = ngx_strlen(req_data);
+
+    if (data && (size >= req_data_len)) {
+        (void) ngx_cpymem(data, req_data, req_data_len);
     }
-    return ngx_strlen(req_data);
+    return req_data_len;
 }
 
 static size_t
 _reqmng_grpc_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 {
-    const char *req_data = ""
-        "HEADERS frame"                         "\n"
-        ":method: POST"                         "\n"
-        ":scheme: http"                         "\n"
-        ":path: /grpc.health.v1.Health/Check"   "\n"
-        ":authority: backend.example.com:50051" "\n"
-        "content-type: application/grpc"        "\n"
-        "te: trailers"                          "\n"
-        "user-agent: nginx-healthcheck"         "\n"
-        "\n"
-        "DATA frame"                            "\n"
-        "00 00 00 00 00"                        "\n";
-    if (data && size) {
-        (void) ngx_cpymem(data, req_data, ngx_min(ngx_strlen(req_data), size));
-        return ngx_min(ngx_strlen(req_data), size);
+    uint8_t req_data[] = {
+        /* ----- HTTP/2 connection preface (24 bytes) -----                     */
+        0x50, 0x52, 0x49, 0x20, 0x2a, 0x20, 0x48, 0x54,  /* "PRI * HT"          */
+        0x54, 0x50, 0x2f, 0x32, 0x2e, 0x30, 0x0d, 0x0a,  /* "TP/2.0\r\n"        */
+        0x0d, 0x0a, 0x53, 0x4d, 0x0d, 0x0a, 0x0d, 0x0a,  /* "\r\nSM\r\n\r\n"    */
+
+        /* ----- SETTINGS frame: length=0, type=0x04, flags=0, stream=0 -----   */
+        0x00, 0x00, 0x00,                                /* length = 0          */
+        0x04,                                            /* type = SETTINGS     */
+        0x00,                                            /* flags = 0           */
+        0x00, 0x00, 0x00, 0x00,                          /* stream id = 0       */
+
+        /* ----- HEADERS frame: stream=1, END_HEADERS (0x04) -----              */
+        0x00, 0x00, 0x88,                                /* length = 136        */
+        0x01,                                            /* type = HEADERS      */
+        0x04,                                            /* flags = END_HEADERS */
+        0x00, 0x00, 0x00, 0x01,                          /* stream id = 1       */
+
+        /* HPACK literals (without indexing, no Huffman) */
+        /* :method = POST */
+        0x00, 0x07, 0x3a, 0x6d, 0x65, 0x74, 0x68, 0x6f, 0x64,
+        0x04, 0x50, 0x4f, 0x53, 0x54,
+
+        /* :path = /grpc.health.v1.Health/Check */
+        0x00, 0x05, 0x3a, 0x70, 0x61, 0x74, 0x68,
+        0x1c, 0x2f, 0x67, 0x72, 0x70, 0x63, 0x2e, 0x68, 0x65,
+        0x61, 0x6c, 0x74, 0x68, 0x2e, 0x76, 0x31, 0x2e, 0x48,
+        0x65, 0x61, 0x6c, 0x74, 0x68, 0x2f, 0x43, 0x68, 0x65,
+        0x63, 0x6b,
+
+        /* :scheme = http */
+        0x00, 0x07, 0x3a, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x65,
+        0x04, 0x68, 0x74, 0x74, 0x70,
+
+        /* :authority = 127.0.0.1:50051 */
+        0x00, 0x0a, 0x3a, 0x61, 0x75, 0x74, 0x68, 0x6f, 0x72,
+        0x69, 0x74, 0x79,
+        0x0e, 0x31, 0x32, 0x37, 0x2e, 0x30, 0x2e, 0x30, 0x2e,
+        0x31, 0x3a, 0x35, 0x30, 0x30, 0x35, 0x31,
+
+        /* content-type = application/grpc */
+        0x00, 0x0c, 0x63, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74,
+        0x2d, 0x74, 0x79, 0x70, 0x65,
+        0x10, 0x61, 0x70, 0x70, 0x6c, 0x69, 0x63, 0x61, 0x74,
+        0x69, 0x6f, 0x6e, 0x2f, 0x67, 0x72, 0x70, 0x63,
+
+        /* te = trailers */
+        0x00, 0x02, 0x74, 0x65,
+        0x08, 0x74, 0x72, 0x61, 0x69, 0x6c, 0x65, 0x72, 0x73,
+
+        /* ----- DATA frame: stream=1, END_STREAM (0x01) -----                  */
+        /* empty HealthCheckRequest: compressed=0, msg_len=0                    */
+        0x00, 0x00, 0x05,                                /* length = 5          */
+        0x00,                                            /* type = DATA         */
+        0x01,                                            /* flags = END_STREAM  */
+        0x00, 0x00, 0x00, 0x01,                          /* stream id = 1       */
+        0x00,                                            /* compressed flag = 0 */
+        0x00, 0x00, 0x00, 0x00                           /* message length = 0 (empty protobuf) */
+    };
+    size_t req_data_len = sizeof(req_data);
+
+    if (data && (size >= req_data_len)) {
+        (void) ngx_cpymem(data, req_data, req_data_len);
     }
-    return ngx_strlen(req_data);
+    return req_data_len;
 }
 
 static void
@@ -449,11 +503,64 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
 static void
 _reqmng_grpc_on_complete(reqmng_ctx_t *ctx)
 {
-    if (ctx->reqtcp.result == NGX_OK && ctx->reqtcp.recv_data) {
-        size_t len = ctx->reqtcp.recv_data->last - ctx->reqtcp.recv_data->pos;
+    if (ctx->reqtcp.result == NGX_OK) {
+        size_t  len = ctx->reqtcp.recv_data->last - ctx->reqtcp.recv_data->pos;
+        u_char *buf = ctx->reqtcp.recv_data->pos;
 
-        ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_grpc_on_complete:: %V -> %uz bytes: \"%*s\"",
-                      &ctx->addr->name, len, len, ctx->reqtcp.recv_data->pos);
+        //ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_grpc_on_complete:: %V -> %uz bytes: \"%*s\"",
+        //              &ctx->addr->name, len, len, ctx->reqtcp.recv_data->pos);
+
+        size_t    ichar = 0;
+        ngx_int_t serving = -1;
+
+        /* Skip HTTP/2 connection preface if present (server should not send it,
+           but be tolerant if client buffer still has leftover). */
+        static const unsigned char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        if (len >= 24 && memcmp(buf, preface, 24) == 0) {
+            ichar = 24;
+        }
+
+        while (ichar + 9 <= len) {
+            uint32_t flen = ((uint32_t)buf[ichar] << 16) |
+                            ((uint32_t)buf[ichar + 1] << 8) |
+                            (uint32_t)buf[ichar + 2];
+            unsigned char ftype = buf[ichar + 3];
+
+            if (flen > 16384) {
+                break;
+            }
+            if (ichar + 9 + flen > len) {
+                break; /* incomplete frame */
+            }
+            /* DATA frame (type 0x00) */
+            if (ftype == 0x00) {
+                const unsigned char *p = buf + ichar + 9;
+                size_t plen = flen;
+
+                /* Need at least: 1 + 4 + 2 = 7 bytes for 08 <status> */
+                if (plen >= 7 && p[0] == 0x00) {
+                    uint32_t msg_len = ((uint32_t)p[1] << 24) |
+                                       ((uint32_t)p[2] << 16) |
+                                       ((uint32_t)p[3] << 8) |
+                                       (uint32_t)p[4];
+                    if (5 + msg_len <= plen && msg_len >= 2 && p[5] == 0x08) {
+                        serving = (ngx_int_t)p[6]; /* serving byte */
+                        break;
+                    }
+                }
+
+                /* Fallback: scan for protobuf pattern 08 <status> in this frame */
+                for (size_t k = 0; k + 1 < plen; k++) {
+                    if (p[k] == 0x08 && p[k + 1] <= 3) {
+                        serving = (int)p[k + 1];
+                        break;
+                    }
+                }
+            }
+            ichar += 9 + flen;
+        }
+        ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_grpc_on_complete:: grpc serving: %i", serving);
+
     } else {
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_grpc_on_complete:: %V failed, result=%i",
                       &ctx->addr->name, ctx->reqtcp.result);

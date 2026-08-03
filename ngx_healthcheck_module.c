@@ -43,7 +43,7 @@ ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
         .cycle       = cycle,
         .ssl         = &mc->ssl,
         .module_type = NGX_HTTP_MODULE,
-        .proto_type  = NGX_HEALTHCHECK_PROTO_HTTPS
+        .proto_type  = NGX_HEALTHCHECK_PROTO_GRPCS
     };
     char *addr = NULL;
     switch (reqmng_conf.proto_type) {
