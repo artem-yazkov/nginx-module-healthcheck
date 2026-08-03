@@ -43,10 +43,12 @@ ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
         .cycle       = cycle,
         .ssl         = &mc->ssl,
         .module_type = NGX_HTTP_MODULE,
-        .proto_type  = NGX_HEALTHCHECK_PROTO_GRPCS
+        .proto_type  = NGX_HEALTHCHECK_PROTO_UDP
     };
     char *addr = NULL;
     switch (reqmng_conf.proto_type) {
+        case NGX_HEALTHCHECK_PROTO_UDP:
+            addr = "127.0.0.1:9998";    break;
         case NGX_HEALTHCHECK_PROTO_TCP:
             addr = "127.0.0.1:9090";    break;
         case NGX_HEALTHCHECK_PROTO_TLS:

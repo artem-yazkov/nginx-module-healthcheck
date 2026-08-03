@@ -64,6 +64,7 @@ _reqtcp_start(reqmng_ctx_t *ctx)
         .sockaddr = ctx->addr->sockaddr,
         .socklen = ctx->addr->socklen,
         .name = &ctx->addr->name,
+        .type = ctx->proto_type == NGX_HEALTHCHECK_PROTO_UDP ? SOCK_DGRAM : SOCK_STREAM,
         .get = ngx_event_get_peer,
         .log = ctx->log,
         .log_error = NGX_ERROR_ERR
@@ -76,13 +77,14 @@ _reqtcp_start(reqmng_ctx_t *ctx)
         _reqtcp_finalize(ctx, NGX_ERROR);
         return NGX_ERROR;
     }
-    ctx->reqtcp.conn.connection->data = ctx;
-    ctx->reqtcp.conn.connection->pool = ctx->reqtcp.pool;
-    ctx->reqtcp.conn.connection->write->handler = _reqtcp_on_write;
-    ctx->reqtcp.conn.connection->read->handler  = _reqtcp_on_read;
+    ngx_connection_t *conn = ctx->reqtcp.conn.connection;
+    conn->data = ctx;
+    conn->pool = ctx->reqtcp.pool;
+    conn->write->handler = _reqtcp_on_write;
+    conn->read->handler  = _reqtcp_on_read;
 
-    ngx_add_timer(ctx->reqtcp.conn.connection->write, ctx->tmout_conn);
-    ngx_add_timer(ctx->reqtcp.conn.connection->read,  ctx->tmout_conn);
+    ngx_add_timer(conn->write, ctx->tmout_conn);
+    ngx_add_timer(conn->read,  ctx->tmout_conn);
 
     if (ctx->ssl) {
         if (rc == NGX_OK) {
@@ -95,7 +97,7 @@ _reqtcp_start(reqmng_ctx_t *ctx)
     }
 
     if (rc == NGX_OK) {
-        _reqtcp_on_write(ctx->reqtcp.conn.connection->write);
+        _reqtcp_on_write(conn->write);
     }
     return NGX_OK;
 }
@@ -329,6 +331,18 @@ _reqtcp_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
 /* ================ Common Management ================== */
 
 static size_t
+_reqmng_udp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
+{
+    const char *req_data = "UDP Request";
+    size_t req_data_len = ngx_strlen(req_data);
+
+    if (data && (size >= req_data_len)) {
+        (void) ngx_cpymem(data, req_data, req_data_len);
+    }
+    return req_data_len;
+}
+
+static size_t
 _reqmng_tcp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 {
     const char *req_data = "TCP Request";
@@ -424,6 +438,20 @@ _reqmng_grpc_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
         (void) ngx_cpymem(data, req_data, req_data_len);
     }
     return req_data_len;
+}
+
+static void
+_reqmng_udp_on_complete(reqmng_ctx_t *ctx)
+{
+    if (ctx->reqtcp.result == NGX_OK && ctx->reqtcp.recv_data) {
+        size_t len = ctx->reqtcp.recv_data->last - ctx->reqtcp.recv_data->pos;
+
+        ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_udp_on_complete:: %V -> %uz bytes: \"%*s\"",
+                      &ctx->addr->name, len, len, ctx->reqtcp.recv_data->pos);
+    } else {
+        ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_udp_on_complete:: %V failed, result=%i",
+                      &ctx->addr->name, ctx->reqtcp.result);
+    }
 }
 
 static void
@@ -628,6 +656,11 @@ ngx_healthcheck_reqmng_init(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
     };
 
     switch ((*reqmng)->proto_type) {
+        case NGX_HEALTHCHECK_PROTO_UDP:
+            (*reqmng)->ssl = NULL;
+            (*reqmng)->req_generator = _reqmng_udp_generate;
+            (*reqmng)->reqtcp.on_complete = _reqmng_udp_on_complete;
+            break;
         case NGX_HEALTHCHECK_PROTO_TCP:
         case NGX_HEALTHCHECK_PROTO_TLS:
             (*reqmng)->ssl = (*reqmng)->proto_type == NGX_HEALTHCHECK_PROTO_TCP ? NULL : (*reqmng)->ssl;
