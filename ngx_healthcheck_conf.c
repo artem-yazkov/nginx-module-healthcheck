@@ -1,3 +1,4 @@
+
 #include "ngx_healthcheck_conf.h"
 
 
@@ -40,6 +41,17 @@ ngx_int_t ngx_strcmp_str(ngx_str_t *left, ngx_str_t *right)
     }
 }
 
+ngx_int_t ngx_strcasecmp_str(ngx_str_t *left, ngx_str_t *right)
+{
+    if (left->len < right->len) {
+        return -1;
+    } else if (left->len > right->len) {
+        return 1;
+    } else {
+        return ngx_strncasecmp(left->data, right->data, right->len);
+    }
+}
+
 /* =================================================================== */
 /* ==================== HTTP MODULE CONFIGURATION ==================== */
 /* =================================================================== */
@@ -47,190 +59,119 @@ ngx_int_t ngx_strcmp_str(ngx_str_t *left, ngx_str_t *right)
 
 extern ngx_module_t ngx_http_healthcheck_module;
 extern ngx_module_t ngx_http_proxy_module;
-extern ngx_module_t ngx_http_grpc_module;
 
-static void _hc_http_location_info(ngx_conf_t *cf, ngx_http_core_loc_conf_t *loc)
+
+void _hc_http_main_dump(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
 {
-    if (loc->loc_conf) {
-        //ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> location '%V', ngx_http_proxy_module index : %ui, name: %s",
-        //              &loc->name, ngx_http_proxy_module.ctx_index, ngx_http_proxy_module.name);
-        ngx_http_upstream_conf_t *puc = loc->loc_conf[ngx_http_proxy_module.ctx_index];
-        ngx_http_upstream_conf_t *guc = NULL;
-
-        if (puc && puc->upstream) {
-            ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> location '%V': proxy backend: %V, proxy ssl: %p",
-                          &loc->name, &puc->upstream->host, &puc->ssl_certificate);
-        } else if (guc) {
-            //ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> location '%V': grpc - %V", &loc->name, &puc->upstream->host);
-        } else {
-            ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> location '%V': no pass", &loc->name);
-        }
-    }
-}
-
-/*
- *  HTTP context handlers
- */
-static ngx_int_t _hc_http_preconfiguration(ngx_conf_t *cf)
-{
-    return NGX_OK;
-}
-
-static ngx_int_t _hc_http_postconfiguration(ngx_conf_t *cf)
-{
-    ngx_log_error(NGX_LOG_WARN, cf->log, 0, "HTTP:");
-
-    ngx_healthcheck_http_main_t *mc = ngx_http_conf_get_module_main_conf(cf, ngx_http_healthcheck_module);
-
-    for (ngx_uint_t ihc = 0; ihc < mc->healthchecks.nelts; ihc ++) {
-        ngx_healthcheck_http_hc_t *hcc = &(((ngx_healthcheck_http_hc_t *)mc->healthchecks.elts)[ihc]);
-        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> health check location: \"%V\", match block: \"%V\"",
-                      &hcc->loc_core->name, hcc->match ? &hcc->match->name : &(ngx_str_t )ngx_string("(no match)"));
-
-        ngx_conf_log_error(NGX_LOG_WARN, cf, 0, "    -> "
-                           "interval: %M, jitter: %M, fails: %ui, passes: %ui, uri: \"%V\", mandatory: %ui, persistent: %ui, match: \"%V\", "
-                           "port: %ui, type: \"%V\", keepalive_time: %M",
-                           hcc->opts->interval,
-                           hcc->opts->jitter,
-                           hcc->opts->fails,
-                           hcc->opts->passes,
-                           &hcc->opts->uri,
-                           hcc->opts->mandatory,
-                           hcc->opts->persistent,
-                           &hcc->opts->match,
-                           hcc->opts->port,
-                           &hcc->opts->type,
-                           hcc->opts->keepalive);
-    }
-
     const char *cmp_names[6] = { " ", "!", "=", "!=", "~", "!~" };
 
-    for (ngx_uint_t imatch = 0; imatch < mc->matches.nelts; imatch ++) {
-        ngx_healthcheck_http_match_t *match = &(((ngx_healthcheck_http_match_t *)mc->matches.elts)[imatch]);
-        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> match block %ui: \"%V\"", imatch, &match->name);
+    for (ngx_uint_t imatch = 0; imatch < hmc->matches.nelts; imatch ++) {
+        ngx_healthcheck_http_match_t *match = &(((ngx_healthcheck_http_match_t *)hmc->matches.elts)[imatch]);
+        ngx_log_error(NGX_LOG_WARN, log, 0, "-> HTTP match block %ui: \"%V\"", imatch, &match->name);
 
         for (ngx_uint_t istat = 0; istat < match->stat_codes_min.nelts; istat++) {
-            ngx_log_error(NGX_LOG_WARN, cf->log, 0, "    -> status: %s %ui-%ui",
+            ngx_log_error(NGX_LOG_WARN, log, 0, "    -> status: %s %ui-%ui",
                           ((ngx_int_t *)match->stat_codes_not.elts)[istat] ? "!" : " ",
                           ((ngx_int_t *)match->stat_codes_min.elts)[istat],
                           ((ngx_int_t *)match->stat_codes_max.elts)[istat]);
         }
 
         for (ngx_uint_t ihead = 0; ihead < match->head_names.nelts; ihead++) {
-            ngx_log_error(NGX_LOG_WARN, cf->log, 0, "    -> header: \"%V\" %s \"%V\"",
+            ngx_log_error(NGX_LOG_WARN, log, 0, "    -> header: \"%V\" %s \"%V\"",
                           &((ngx_str_t *)match->head_names.elts)[ihead],
                           cmp_names[((ngx_int_t *)match->head_cmp.elts)[ihead]],
                           &((ngx_str_t *)match->head_vals.elts)[ihead]);
         }
 
         for (ngx_uint_t ibody = 0; ibody < match->body_vals.nelts; ibody++) {
-            ngx_log_error(NGX_LOG_WARN, cf->log, 0, "    -> body: %s \"%V\"",
+            ngx_log_error(NGX_LOG_WARN, log, 0, "    -> body: %s \"%V\"",
                           cmp_names[((ngx_int_t *)match->body_cmp.elts)[ibody]],
                           &((ngx_str_t *)match->body_vals.elts)[ibody]);
         }
     }
 
-    return NGX_OK;
+    const char *type_names[]  = { "PROTO_UNSET",
+                                  "PROTO_UDP", "PROTO_TCP", "PROTO_TLS",
+                                  "PROTO_HTTP", "PROTO_HTTPS", "PROTO_GRPC", "PROTO_GRPCS" };
+    const ngx_uint_t type_length = sizeof(type_names) / sizeof(type_names[0]);
 
-    ngx_http_upstream_main_conf_t *umc = ngx_http_conf_get_module_main_conf(cf, ngx_http_upstream_module);
-    if (umc == NULL) {
-        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "failed to get upstream main conf");
+    for (ngx_uint_t ihc = 0; ihc < hmc->healthchecks.nelts; ihc ++) {
+        ngx_healthcheck_http_hc_t *hc = &(((ngx_healthcheck_http_hc_t *)hmc->healthchecks.elts)[ihc]);
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+                "-> HTTP health_check directive:\n"
+                "    -> location:     \"%V\"    \n"
+                "    -> upstream:     \"%V\"    \n"
+                "    -> match:        \"%V\"    \n"
+                "    -> interval:       %M      \n"
+                "    -> jitter:         %M      \n"
+                "    -> fails:          %ui     \n"
+                "    -> passes:         %ui     \n"
+                "    -> uri:          \"%V\"    \n"
+                "    -> mandatory:      %ui     \n"
+                "    -> persistent:     %ui     \n"
+                "    -> match:        \"%V\"    \n"
+                "    -> port:           %ui     \n"
+                "    -> type:           %ui (%s)\n"
+                "    -> keepalive_time: %M      \n",
 
-        return NGX_ERROR;
+                &hc->clc->name,
+                &hc->upstream->host,
+                &hc->match->name,
+                 hc->interval,
+                 hc->jitter,
+                 hc->fails,
+                 hc->passes,
+                &hc->uri,
+                 hc->mandatory,
+                 hc->persistent,
+                &hc->match_name,
+                 hc->port,
+                 hc->type, hc->type >= type_length ? "UNEXPECTED" : type_names[hc->type],
+                 hc->keepalive);
     }
-    for (ngx_uint_t iup = 0; iup < umc->upstreams.nelts; iup++) {
-        ngx_http_upstream_srv_conf_t *usc = ((ngx_http_upstream_srv_conf_t **)umc->upstreams.elts)[iup];
-        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "upstream '%V':", &usc->host);
 
-        if (usc->servers == NULL || usc->servers->nelts == 0) {
-            ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> (no servers)");
-            continue;
+}
+
+/*
+ *  HTTP context handlers
+ */
+
+static ngx_int_t _hc_http_postconfiguration(ngx_conf_t *cf)
+{
+    ngx_healthcheck_http_main_t   *hmc = ngx_http_conf_get_module_main_conf(cf, ngx_http_healthcheck_module);
+
+    for (ngx_uint_t ihc = 0; ihc < hmc->healthchecks.nelts; ihc ++) {
+        ngx_healthcheck_http_hc_t *hc = &(((ngx_healthcheck_http_hc_t *)hmc->healthchecks.elts)[ihc]);
+        ngx_http_upstream_conf_t  *uc =
+                (ngx_http_upstream_conf_t *)hc->clc->loc_conf[ngx_http_proxy_module.ctx_index];
+
+        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "%ui -> %V", ihc, &hc->clc->name);
+        if (!uc || !uc->upstream || !(uc->upstream->flags & NGX_HTTP_UPSTREAM_CREATE) ) {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                    "_hc_http_postconfiguration:: "
+                    "\"health_check\" directive require local \"proxy_pass\" with valid \"upstream\" block");
+            return NGX_ERROR;
         }
-        for (ngx_uint_t isrv = 0; isrv < usc->servers->nelts; isrv++) {
-            ngx_http_upstream_server_t *usrv = &((ngx_http_upstream_server_t *)usc->servers->elts)[isrv];
+        hc->upstream = uc->upstream;
 
-            for (ngx_uint_t iaddr = 0; iaddr < usrv->naddrs; iaddr++) {
-                ngx_log_error(NGX_LOG_WARN, cf->log, 0,"  -> %V%s",
-                              &usrv->addrs[iaddr].name, usrv->down ? " [down]" : "");
+        if (hc->match_name.len) {
+            for (ngx_uint_t imatch = 0; imatch < hmc->matches.nelts; imatch ++) {
+                ngx_healthcheck_http_match_t *match = &(((ngx_healthcheck_http_match_t *)hmc->matches.elts)[imatch]);
+                if (ngx_strcasecmp_str(&match->name, &hc->match_name) == 0) {
+                    hc->match = match;
+                    break;
+                }
             }
-        }
-    }
-
-    ngx_http_core_main_conf_t  *cmc = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
-    for (ngx_uint_t isrv = 0; isrv < cmc->servers.nelts; isrv++) {
-        ngx_http_core_srv_conf_t *csc = ((ngx_http_core_srv_conf_t **)cmc->servers.elts)[isrv];
-        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "server '%V':", &csc->server_name);
-
-        ngx_http_core_loc_conf_t *clc = csc->ctx->loc_conf[ngx_http_core_module.ctx_index];
-        if (clc->static_locations) {
-            ngx_array_t *stack = ngx_array_create(cf->pool, 32, sizeof(ngx_http_location_tree_node_t *));
-            ngx_uint_t   stack_elts = 0;
-            if (!stack) {
-                ngx_log_error(NGX_LOG_ERR, cf->log, 0, "failed to create stack for location traversal");
+            if (!hc->match) {
+                ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                        "_hc_http_postconfiguration:: "
+                        "\"health_check\" require match block \"%V\"", &hc->match_name);
                 return NGX_ERROR;
             }
-            ngx_http_location_tree_node_t **root = ngx_array_push(stack);
-            if (!root) {
-                ngx_log_error(NGX_LOG_ERR, cf->log, 0, "ngx_array_push allocation failed");
-                return NGX_ERROR;
-            }
-            *root = clc->static_locations;
-
-            while (stack->nelts > stack_elts) {
-                ngx_http_location_tree_node_t **nodes = stack->elts;
-                ngx_http_location_tree_node_t *node = nodes[stack_elts];
-                stack_elts++;
-
-                if (!node) {
-                    continue;
-                }
-                if (node->exact && node->exact->name.len > 0) {
-                    _hc_http_location_info(cf, node->exact);
-                    nodes = ngx_array_push(stack);
-                    if (!nodes) {
-                        ngx_log_error(NGX_LOG_ERR, cf->log, 0, "ngx_array_push allocation failed");
-                        return NGX_ERROR;
-                    }
-                    *nodes = node->exact->static_locations;
-                }
-                if (node->inclusive && node->inclusive->name.len > 0) {
-                    _hc_http_location_info(cf, node->inclusive);
-                    nodes = ngx_array_push(stack);
-                    if (!nodes) {
-                        ngx_log_error(NGX_LOG_ERR, cf->log, 0, "ngx_array_push allocation failed");
-                        return NGX_ERROR;
-                    }
-                    *nodes = node->inclusive->static_locations;
-                }
-
-                if (node->left) {
-                    nodes = ngx_array_push(stack);
-                    if (!nodes) {
-                        ngx_log_error(NGX_LOG_ERR, cf->log, 0, "ngx_array_push allocation failed");
-                        return NGX_ERROR;
-                    }
-                    *nodes = node->left;
-                }
-                if (node->tree) {
-                    nodes = ngx_array_push(stack);
-                    if (!nodes) {
-                        ngx_log_error(NGX_LOG_ERR, cf->log, 0, "ngx_array_push allocation failed");
-                        return NGX_ERROR;
-                    }
-                    *nodes = node->tree;
-                }
-                if (node->right) {
-                    nodes = ngx_array_push(stack);
-                    if (!nodes) {
-                        ngx_log_error(NGX_LOG_ERR, cf->log, 0, "ngx_array_push allocation failed");
-                        return NGX_ERROR;
-                    }
-                    *nodes = node->right;
-                }
-            }
         }
     }
 
+    _hc_http_main_dump(cf->log, hmc);
 
     return NGX_OK;
 }
@@ -252,63 +193,6 @@ static void *_hc_http_create_main_conf(ngx_conf_t *cf)
     return mc;
 }
 
-static void *_hc_http_create_loc_conf(ngx_conf_t *cf)
-{
-    ngx_healthcheck_http_loc_t *lc = ngx_pcalloc(cf->pool, sizeof(ngx_healthcheck_http_loc_t));
-    if (!lc) {
-        ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "ngx_pcalloc allocation failed");
-        return NULL;
-    }
-    *lc = (ngx_healthcheck_http_loc_t) {
-        .is_present = 0,
-        .interval   = 5000,
-        .jitter     = 0,
-        .fails      = 1,
-        .passes     = 1,
-        .uri        = ngx_string("/"),
-        .mandatory  = 0,
-        .persistent = 0,
-        .match      = ngx_null_string,
-        .port       = NGX_CONF_UNSET_UINT,
-        .type       = ngx_null_string,
-        .keepalive  = 0
-    };
-    return lc;
-}
-
-static char *_hc_http_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
-{
-    ngx_healthcheck_http_main_t  *mc = ngx_http_conf_get_module_main_conf(cf, ngx_http_healthcheck_module);
-    ngx_http_core_loc_conf_t    *clc = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
-    ngx_http_upstream_conf_t    *plc = ngx_http_conf_get_module_loc_conf(cf, ngx_http_proxy_module);
-    ngx_healthcheck_http_loc_t   *lc = child;
-
-    if (lc->is_present) {
-        ngx_healthcheck_http_hc_t *hcc = ngx_array_push(&mc->healthchecks);
-        if (!hcc) {
-            return "memory allocation error on merge_loc_conf processing";
-        }
-        if (!plc || !plc->upstream || !plc->upstream->servers) {
-            return "require \"proxy_pass\" configured with some upstream block";
-        }
-        *hcc = (ngx_healthcheck_http_hc_t) { .loc_core = clc, .upstream = plc, .opts = lc };
-        if (lc->match.len) {
-            ngx_uint_t imatch = 0;
-            for (; imatch < mc->matches.nelts; imatch ++) {
-                ngx_healthcheck_http_match_t *match = &(((ngx_healthcheck_http_match_t *)mc->matches.elts)[imatch]);
-                if (!ngx_strcmp_str(&match->name, &lc->match)) {
-                    hcc->match    = match;
-                    break;
-                }
-            }
-            if (imatch == mc->matches.nelts) {
-                return "\"match\" argument present, but according match block not found";
-            }
-        }
-    }
-    return NGX_CONF_OK;
-}
-
 /*
  *  HTTP directive handlers
  */
@@ -316,10 +200,40 @@ static char *_hc_http_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 static char *
 _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
-    ngx_healthcheck_http_loc_t *lc = conf;
+    ngx_healthcheck_http_main_t  *mc  = conf;
+    ngx_http_core_loc_conf_t     *clc = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+
+    if (mc->healthchecks.nelts) {
+        ngx_healthcheck_http_hc_t *hcc_prev =
+                &((ngx_healthcheck_http_hc_t *)mc->healthchecks.elts)[mc->healthchecks.nelts - 1];
+        if (hcc_prev->clc == clc) {
+            return "second \"health_check\" directive on the same location";
+        }
+    }
+
+    ngx_healthcheck_http_hc_t *hc = ngx_array_push(&mc->healthchecks);
+    if (!hc) {
+        return "memory allocation error at \"health_check\" directive handler";
+    }
+    *hc = (ngx_healthcheck_http_hc_t) {
+        .type       = NGX_HEALTHCHECK_PROTO_UNSET,
+        .interval   = 5000,
+        .jitter     = 0,
+        .fails      = 1,
+        .passes     = 1,
+        .uri        = ngx_string("/"),
+        .mandatory  = 0,
+        .persistent = 0,
+        .port       = NGX_CONF_UNSET_UINT,
+        .keepalive  = 0,
+        .match_name = ngx_null_string,
+        .match      = NULL,
+        .clc        = clc,
+        .upstream   = NULL
+    };
 
     ngx_str_t *params = cf->args->elts;
-    ngx_uint_t nelts = cf->args->nelts;
+    ngx_uint_t nelts  = cf->args->nelts;
 
     for (ngx_uint_t iarg = 1; iarg < nelts; iarg++) {
         ngx_str_t key = ngx_null_string;
@@ -339,47 +253,59 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             key = params[iarg];
         }
 
-        if (!ngx_strcmp_ntchar(&key, "interval") && val.len) {
-            if ((lc->interval = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
-                return "unexpected value for \"interval\" argument";
+        if (!ngx_strcmp_ntchar(&key, "interval")) {
+            if (!val.len || (hc->interval = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
+                return "incorrect value for \"interval\" argument";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "jitter") && val.len) {
-            if ((lc->jitter = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
-                return "unexpected value for \"jitter\" argument";
+        } else if (!ngx_strcmp_ntchar(&key, "jitter")) {
+            if (!val.len || (hc->jitter = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
+                return "incorrect value for \"jitter\" argument";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "fails") && val.len) {
-            if ((lc->fails = ngx_atoi(val.data, val.len)) == (ngx_msec_t) NGX_ERROR) {
-                return "unexpected value for \"fails\" argument";
+        } else if (!ngx_strcmp_ntchar(&key, "fails")) {
+            if (!val.len || (hc->fails = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
+                return "incorrect value for \"fails\" argument";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "passes") && val.len) {
-            if ((lc->passes = ngx_atoi(val.data, val.len)) == (ngx_msec_t) NGX_ERROR) {
-                return "unexpected value for \"passes\" argument";
+        } else if (!ngx_strcmp_ntchar(&key, "passes")) {
+            if (!val.len || (hc->passes = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
+                return "incorrect value for \"passes\" argument";
             }
         } else if (!ngx_strcmp_ntchar(&key, "uri") && val.len) {
-            if (ngx_strdup_ntchar(cf->pool, &lc->uri, (char *)val.data) == NGX_ERROR) {
-                return "memory allocation error while \"uri\" directive processing";
+            if (!val.len || ngx_strdup_ntchar(cf->pool, &hc->uri, (char *)val.data) == NGX_ERROR) {
+                return "incorrect value/processing error for \"uri\" directive";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "mandatory") && !val.len) {
-            lc->mandatory = 1;
-
-        } else if (!ngx_strcmp_ntchar(&key, "persistent") && !val.len) {
-            lc->persistent = 1;
-
-        } else if (!ngx_strcmp_ntchar(&key, "match") && val.len) {
-            if (ngx_strdup_ntchar(cf->pool, &lc->match, (char *)val.data) == NGX_ERROR) {
-                return "memory allocation error while \"match\" directive processing";
+        } else if (!ngx_strcmp_ntchar(&key, "mandatory")) {
+            if (val.len) {
+                return "no value expected for \"mandatory\" directive";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "port") && val.len) {
-            if ((lc->port = ngx_atoi(val.data, val.len)) == (ngx_msec_t) NGX_ERROR) {
-                return "unexpected value for \"port\" argument";
+            hc->mandatory = 1;
+        } else if (!ngx_strcmp_ntchar(&key, "persistent")) {
+            if (val.len) {
+                return "no value expected for \"persistent\" directive";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "type") && val.len) {
-            if (ngx_strdup_ntchar(cf->pool, &lc->type, (char *)val.data) == NGX_ERROR) {
-                return "memory allocation error while \"type\" directive processing";
+            hc->persistent = 1;
+        } else if (!ngx_strcmp_ntchar(&key, "match")) {
+            if (!val.len || ngx_strdup_ntchar(cf->pool, &hc->match_name, (char *)val.data) == NGX_ERROR) {
+                return "incorrect value/processing error for \"match\" directive";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "keepalive_time") && val.len) {
-            if ((lc->keepalive = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
-                return "unexpected value for \"keepalive_time\" argument";
+        } else if (!ngx_strcmp_ntchar(&key, "port")) {
+            if (!val.len || (hc->port = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
+                return "incorrect value for \"port\" argument";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "type")) {
+            if (val.len && !ngx_strcmp_ntchar(&val, "http")) {
+                hc->type = NGX_HEALTHCHECK_PROTO_HTTP;
+            } else if (val.len && !ngx_strcmp_ntchar(&val, "https")) {
+                hc->type = NGX_HEALTHCHECK_PROTO_HTTPS;
+            } else if (val.len && !ngx_strcmp_ntchar(&val, "grpc")) {
+                hc->type = NGX_HEALTHCHECK_PROTO_GRPC;
+            } else if (val.len && !ngx_strcmp_ntchar(&val, "grpcs")) {
+                hc->type = NGX_HEALTHCHECK_PROTO_GRPCS;
+            } else {
+                return "incorrect value for \"type\" argument: should be http/https/grpc/grpcs on HTTP context";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "keepalive_time")) {
+            if (!val.len || (hc->keepalive = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
+                return "incorrect value for \"keepalive_time\" argument";
             }
         } else {
             static char errbuf[64];
@@ -387,7 +313,11 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             return errbuf;
         }
     }
-    lc->is_present = 1;
+
+    if (hc->type == NGX_HEALTHCHECK_PROTO_UNSET) {
+        return "\"type\" argument is mandatory and should be http/https/grpc/grpcs on HTTP context";
+    }
+
     return NGX_CONF_OK;
 }
 
@@ -571,8 +501,8 @@ _hc_http_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     for (ngx_uint_t imatch = 0; imatch < mcf->matches.nelts; imatch ++) {
         ngx_healthcheck_http_match_t *match = &(((ngx_healthcheck_http_match_t *)mcf->matches.elts)[imatch]);
-        if (!ngx_strcmp_str(name, &match->name)) {
-            return "duplicate \"match\" block";
+        if (!ngx_strcasecmp_str(name, &match->name)) {
+            return "\"match\" blocks names must be unique";
         }
     }
 
@@ -606,9 +536,9 @@ _hc_http_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 ngx_command_t ngx_healthcheck_conf_http_directives[] = {
     { ngx_string("health_check"),
-      NGX_HTTP_LOC_CONF | NGX_CONF_1MORE,
+      NGX_HTTP_LOC_CONF | NGX_CONF_ANY,
       _hc_http_directive_health_check,
-      NGX_HTTP_LOC_CONF_OFFSET,
+      NGX_HTTP_MAIN_CONF_OFFSET,
       0,
       NULL },
     { ngx_string("match"),
@@ -621,14 +551,14 @@ ngx_command_t ngx_healthcheck_conf_http_directives[] = {
 };
 
 ngx_http_module_t ngx_healthcheck_conf_http = {
-    _hc_http_preconfiguration,      /* preconfiguration              */
+    NULL,                           /* preconfiguration              */
     _hc_http_postconfiguration,     /* postconfiguration             */
     _hc_http_create_main_conf,      /* create main configuration     */
     NULL,                           /* init main configuration       */
     NULL,                           /* create server configuration   */
     NULL,                           /* merge server configuration    */
-    _hc_http_create_loc_conf,       /* create location configuration */
-    _hc_http_merge_loc_conf         /* merge location configuration  */
+    NULL,                           /* create location configuration */
+    NULL                            /* merge location configuration  */
 };
 
 
@@ -653,8 +583,8 @@ static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
 
     for (ngx_uint_t ihc = 0; ihc < mc->healthchecks.nelts; ihc ++) {
         ngx_healthcheck_stream_hc_t *hcc = &(((ngx_healthcheck_stream_hc_t *)mc->healthchecks.elts)[ihc]);
-        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> health check server; match block: \"%V\"",
-                      hcc->match ? &hcc->match->name : &(ngx_str_t )ngx_string("(no match)"));
+        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> health check server; match_name block: \"%V\"",
+                      hcc->match ? &hcc->match->name : &(ngx_str_t )ngx_string("(no match_name)"));
 
         ngx_conf_log_error(NGX_LOG_WARN, cf, 0, "    -> "
                            "interval: %M, jitter: %M, fails: %ui, passes: %ui, mandatory: %ui, persistent: %ui, match: \"%V\", "
@@ -665,14 +595,14 @@ static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
                            hcc->opts->passes,
                            hcc->opts->mandatory,
                            hcc->opts->persistent,
-                           &hcc->opts->match,
+                           &hcc->opts->match_name,
                            hcc->opts->port,
                            &hcc->opts->type);
     }
 
     for (ngx_uint_t imatch = 0; imatch < mc->matches.nelts; imatch ++) {
         ngx_healthcheck_stream_match_t *match = &(((ngx_healthcheck_stream_match_t *)mc->matches.elts)[imatch]);
-        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> match block %ui: \"%V\"", imatch, &match->name);
+        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> match_name block %ui: \"%V\"", imatch, &match->name);
         ngx_log_error(NGX_LOG_WARN, cf->log, 0, "    -> send: \"%V\"", &match->send);
 
         for (ngx_uint_t iexp = 0; iexp < match->expect.nelts; iexp++) {
@@ -712,7 +642,7 @@ static void *_hc_stream_create_srv_conf(ngx_conf_t *cf)
         .passes     = 1,
         .mandatory  = 0,
         .persistent = 0,
-        .match      = ngx_null_string,
+        .match_name      = ngx_null_string,
         .port       = NGX_CONF_UNSET_UINT,
         .type       = ngx_null_string
     };
@@ -731,17 +661,17 @@ static char *_hc_stream_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child
             return "memory allocation error on merge_loc_conf processing";
         }
         *hcc = (ngx_healthcheck_stream_hc_t) { .srv_core = csc, .opts = sc };
-        if (sc->match.len) {
+        if (sc->match_name.len) {
             ngx_uint_t imatch = 0;
             for (; imatch < mc->matches.nelts; imatch ++) {
                 ngx_healthcheck_stream_match_t *match = &(((ngx_healthcheck_stream_match_t *)mc->matches.elts)[imatch]);
-                if (!ngx_strcmp_str(&match->name, &sc->match)) {
+                if (!ngx_strcmp_str(&match->name, &sc->match_name)) {
                     hcc->match    = match;
                     break;
                 }
             }
             if (imatch == mc->matches.nelts) {
-                return "\"match\" argument present, but no according match block found";
+                return "\"match_name\" argument present, but no according match block found";
             }
         }
     }
@@ -796,8 +726,8 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
         } else if (!ngx_strcmp_ntchar(&key, "persistent") && !val.len) {
             lc->persistent = 1;
 
-        } else if (!ngx_strcmp_ntchar(&key, "match") && val.len) {
-            if (ngx_strdup_ntchar(cf->pool, &lc->match, (char *)val.data) == NGX_ERROR) {
+        } else if (!ngx_strcmp_ntchar(&key, "match_name") && val.len) {
+            if (ngx_strdup_ntchar(cf->pool, &lc->match_name, (char *)val.data) == NGX_ERROR) {
                 return "memory allocation error while \"match\" directive processing";
             }
         } else if (!ngx_strcmp_ntchar(&key, "port") && val.len) {
@@ -881,7 +811,7 @@ _hc_stream_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     for (ngx_uint_t imatch = 0; imatch < mcf->matches.nelts; imatch ++) {
         ngx_healthcheck_stream_match_t *match = &(((ngx_healthcheck_stream_match_t *)mcf->matches.elts)[imatch]);
         if (!ngx_strcmp_str(name, &match->name)) {
-            return "duplicate \"match\" block";
+            return "duplicate \"match_name\" block";
         }
     }
 

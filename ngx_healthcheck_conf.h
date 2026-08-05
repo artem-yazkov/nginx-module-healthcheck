@@ -4,6 +4,7 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_http.h>
+#include <ngx_http_upstream.h>
 #include <ngx_stream.h>
 #include <ngx_regex.h>
 #include <ngx_event_openssl.h>
@@ -25,41 +26,35 @@
 #define NGX_HEALTHCHECK_CMP_LK          4   /* like        */
 #define NGX_HEALTHCHECK_CMP_NL          5   /* not like    */
 
-
-typedef struct ngx_healthcheck_http_loc_s {
-    ngx_uint_t is_present;
-    ngx_uint_t proto;
-    ngx_msec_t interval;
-    ngx_msec_t jitter;
-    ngx_uint_t fails;
-    ngx_uint_t passes;
-    ngx_str_t  uri;
-    ngx_uint_t mandatory;
-    ngx_uint_t persistent;
-    ngx_str_t  match;
-    ngx_uint_t port;
-    ngx_str_t  type;
-    ngx_msec_t keepalive;
-} ngx_healthcheck_http_loc_t;
-
 typedef struct ngx_healthcheck_http_match_s {
-    ngx_str_t   name;
-    ngx_array_t stat_codes_min;
-    ngx_array_t stat_codes_max;
-    ngx_array_t stat_codes_not;
-    ngx_array_t head_names;
-    ngx_array_t head_vals;
-    ngx_array_t head_cmp;
-    ngx_array_t body_vals;
-    ngx_array_t body_cmp;
-    ngx_array_t variables;
+    ngx_str_t                     name;
+    ngx_array_t                   stat_codes_min;
+    ngx_array_t                   stat_codes_max;
+    ngx_array_t                   stat_codes_not;
+    ngx_array_t                   head_names;
+    ngx_array_t                   head_vals;
+    ngx_array_t                   head_cmp;
+    ngx_array_t                   body_vals;
+    ngx_array_t                   body_cmp;
+    ngx_array_t                   variables;
 } ngx_healthcheck_http_match_t;
 
 typedef struct ngx_healthcheck_http_hc_s {
-    ngx_http_core_loc_conf_t     *loc_core;
-    ngx_http_upstream_conf_t     *upstream;
+    ngx_uint_t                    type;
+    ngx_msec_t                    interval;
+    ngx_msec_t                    jitter;
+    ngx_uint_t                    fails;
+    ngx_uint_t                    passes;
+    ngx_str_t                     uri;
+    ngx_uint_t                    mandatory;
+    ngx_uint_t                    persistent;
+    ngx_uint_t                    port;
+    ngx_msec_t                    keepalive;
+    ngx_str_t                     match_name;
+
     ngx_healthcheck_http_match_t *match;
-    ngx_healthcheck_http_loc_t   *opts;
+    ngx_http_core_loc_conf_t     *clc;
+    ngx_http_upstream_srv_conf_t *upstream;
 } ngx_healthcheck_http_hc_t;
 
 typedef struct ngx_healthcheck_http_main_s {
@@ -81,7 +76,7 @@ typedef struct ngx_healthcheck_stream_srv_s {
     ngx_uint_t passes;
     ngx_uint_t mandatory;
     ngx_uint_t persistent;
-    ngx_str_t  match;
+    ngx_str_t  match_name;
     ngx_uint_t port;
     ngx_str_t  type;
 } ngx_healthcheck_stream_srv_t;
