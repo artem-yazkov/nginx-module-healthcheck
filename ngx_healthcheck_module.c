@@ -31,6 +31,8 @@ ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
     }
     SSL_CTX_set_verify(mc->ssl.ctx, SSL_VERIFY_NONE, NULL);
 
+    return NGX_OK;
+
     ngx_int_t rr = ngx_array_init(&mc->reqmngs, cycle->pool, 16, sizeof(ngx_healthcheck_reqmng_t *));
     if (rr != NGX_OK) {
         ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "ngx_array_init failed");

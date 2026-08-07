@@ -99,37 +99,34 @@ void _hc_http_main_dump(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
         ngx_healthcheck_http_hc_t *hc = &(((ngx_healthcheck_http_hc_t *)hmc->healthchecks.elts)[ihc]);
         ngx_log_error(NGX_LOG_WARN, log, 0,
                 "-> HTTP health_check directive:\n"
-                "    -> location:     \"%V\"    \n"
-                "    -> upstream:     \"%V\"    \n"
-                "    -> match:        \"%V\"    \n"
+                "    -> type:           %ui (%s)\n"
                 "    -> interval:       %M      \n"
                 "    -> jitter:         %M      \n"
                 "    -> fails:          %ui     \n"
                 "    -> passes:         %ui     \n"
-                "    -> uri:          \"%V\"    \n"
                 "    -> mandatory:      %ui     \n"
                 "    -> persistent:     %ui     \n"
-                "    -> match:        \"%V\"    \n"
                 "    -> port:           %ui     \n"
-                "    -> type:           %ui (%s)\n"
-                "    -> keepalive_time: %M      \n",
+                "    -> uri:          \"%V\"    \n"
+                "    -> keepalive:      %M      \n"
+                "    -> match:        \"%V\"    \n"
+                "    -> upstream:     \"%V\"    \n"
+                "    -> location:     \"%V\"    \n",
 
-                &hc->clc->name,
-                &hc->upstream->host,
-                &hc->match->name,
-                 hc->interval,
-                 hc->jitter,
-                 hc->fails,
-                 hc->passes,
-                &hc->uri,
-                 hc->mandatory,
-                 hc->persistent,
-                &hc->match_name,
-                 hc->port,
-                 hc->type, hc->type >= type_length ? "UNEXPECTED" : type_names[hc->type],
-                 hc->keepalive);
+                hc->type, hc->type >= type_length ? "UNEXPECTED" : type_names[hc->type],
+                hc->interval,
+                hc->jitter,
+                hc->fails,
+                hc->passes,
+                hc->mandatory,
+                hc->persistent,
+                hc->port,
+               &hc->uri,
+                hc->keepalive,
+                hc->match ? &hc->match->name : &((ngx_str_t) ngx_string("no match set")),
+               &hc->upstream->host,
+               &hc->clc->name);
     }
-
 }
 
 /*
@@ -145,7 +142,6 @@ static ngx_int_t _hc_http_postconfiguration(ngx_conf_t *cf)
         ngx_http_upstream_conf_t  *uc =
                 (ngx_http_upstream_conf_t *)hc->clc->loc_conf[ngx_http_proxy_module.ctx_index];
 
-        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "%ui -> %V", ihc, &hc->clc->name);
         if (!uc || !uc->upstream || !(uc->upstream->flags & NGX_HTTP_UPSTREAM_CREATE) ) {
             ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
                     "_hc_http_postconfiguration:: "
@@ -226,6 +222,7 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         .persistent = 0,
         .port       = NGX_CONF_UNSET_UINT,
         .keepalive  = 0,
+
         .match_name = ngx_null_string,
         .match      = NULL,
         .clc        = clc,
@@ -536,7 +533,7 @@ _hc_http_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 ngx_command_t ngx_healthcheck_conf_http_directives[] = {
     { ngx_string("health_check"),
-      NGX_HTTP_LOC_CONF | NGX_CONF_ANY,
+      NGX_HTTP_LOC_CONF | NGX_CONF_1MORE,
       _hc_http_directive_health_check,
       NGX_HTTP_MAIN_CONF_OFFSET,
       0,
@@ -568,49 +565,100 @@ ngx_http_module_t ngx_healthcheck_conf_http = {
 
 extern ngx_module_t ngx_stream_healthcheck_module;
 
-static ngx_int_t _hc_stream_preconfiguration(ngx_conf_t *cf)
+void _hc_stream_main_dump(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
 {
-    return NGX_OK;
+    const char *cmp_names[6] = { " ", "!", "=", "!=", "~", "!~" };
+
+    for (ngx_uint_t imatch = 0; imatch < hmc->matches.nelts; imatch ++) {
+        ngx_healthcheck_stream_match_t *match = &(((ngx_healthcheck_stream_match_t *)hmc->matches.elts)[imatch]);
+        ngx_log_error(NGX_LOG_WARN, log, 0, "-> STREAM match block %ui: \"%V\"", imatch, &match->name);
+        ngx_log_error(NGX_LOG_WARN, log, 0, "    -> send: \"%V\"", &match->send);
+
+        for (ngx_uint_t iexp = 0; iexp < match->expect.nelts; iexp++) {
+            ngx_log_error(NGX_LOG_WARN, log, 0, "    -> expect: %s \"%V\"",
+                          cmp_names[((ngx_int_t *)match->expect_cmp.elts)[iexp]],
+                          &((ngx_str_t *)match->expect.elts)[iexp]);
+        }
+    }
+
+    const char *type_names[]  = { "PROTO_UNSET",
+                                  "PROTO_UDP", "PROTO_TCP", "PROTO_TLS",
+                                  "PROTO_HTTP", "PROTO_HTTPS", "PROTO_GRPC", "PROTO_GRPCS" };
+    const ngx_uint_t type_length = sizeof(type_names) / sizeof(type_names[0]);
+
+    for (ngx_uint_t ihc = 0; ihc < hmc->healthchecks.nelts; ihc ++) {
+        ngx_healthcheck_stream_hc_t *hc = &(((ngx_healthcheck_stream_hc_t *)hmc->healthchecks.elts)[ihc]);
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+                "-> STREAM health_check directive:\n"
+                "    -> type:           %ui (%s)\n"
+                "    -> interval:       %M      \n"
+                "    -> jitter:         %M      \n"
+                "    -> fails:          %ui     \n"
+                "    -> passes:         %ui     \n"
+                "    -> mandatory:      %ui     \n"
+                "    -> persistent:     %ui     \n"
+                "    -> port:           %ui     \n"
+                "    -> match:        \"%V\"    \n"
+                "    -> upstream:     \"%V\"    \n",
+
+                hc->type, hc->type >= type_length ? "UNEXPECTED" : type_names[hc->type],
+                hc->interval,
+                hc->jitter,
+                hc->fails,
+                hc->passes,
+                hc->mandatory,
+                hc->persistent,
+                hc->port,
+                hc->match ? &hc->match->name : &((ngx_str_t) ngx_string("no match set")),
+               &hc->upstream->host);
+    }
 }
+
+/*
+ *  STREAM context handlers
+ */
 
 static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
 {
-    ngx_log_error(NGX_LOG_WARN, cf->log, 0, "STREAM:");
+    ngx_stream_upstream_main_conf_t *umc = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_upstream_module);
+    ngx_healthcheck_stream_main_t   *hmc = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_healthcheck_module);
 
-    ngx_healthcheck_stream_main_t *mc = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_healthcheck_module);
+    for (ngx_uint_t ihc = 0; ihc < hmc->healthchecks.nelts; ihc ++) {
+        ngx_healthcheck_stream_hc_t *hc = &(((ngx_healthcheck_stream_hc_t *)hmc->healthchecks.elts)[ihc]);
 
-    const char *cmp_names[6] = { " ", "!", "=", "!=", "~", "!~" };
-
-    for (ngx_uint_t ihc = 0; ihc < mc->healthchecks.nelts; ihc ++) {
-        ngx_healthcheck_stream_hc_t *hcc = &(((ngx_healthcheck_stream_hc_t *)mc->healthchecks.elts)[ihc]);
-        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> health check server; match_name block: \"%V\"",
-                      hcc->match ? &hcc->match->name : &(ngx_str_t )ngx_string("(no match_name)"));
-
-        ngx_conf_log_error(NGX_LOG_WARN, cf, 0, "    -> "
-                           "interval: %M, jitter: %M, fails: %ui, passes: %ui, mandatory: %ui, persistent: %ui, match: \"%V\", "
-                           "port: %ui, type: \"%V\"",
-                           hcc->opts->interval,
-                           hcc->opts->jitter,
-                           hcc->opts->fails,
-                           hcc->opts->passes,
-                           hcc->opts->mandatory,
-                           hcc->opts->persistent,
-                           &hcc->opts->match_name,
-                           hcc->opts->port,
-                           &hcc->opts->type);
-    }
-
-    for (ngx_uint_t imatch = 0; imatch < mc->matches.nelts; imatch ++) {
-        ngx_healthcheck_stream_match_t *match = &(((ngx_healthcheck_stream_match_t *)mc->matches.elts)[imatch]);
-        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "  -> match_name block %ui: \"%V\"", imatch, &match->name);
-        ngx_log_error(NGX_LOG_WARN, cf->log, 0, "    -> send: \"%V\"", &match->send);
-
-        for (ngx_uint_t iexp = 0; iexp < match->expect.nelts; iexp++) {
-            ngx_log_error(NGX_LOG_WARN, cf->log, 0, "    -> expect: %s \"%V\"",
-                          cmp_names[((ngx_int_t *)match->expect_cmp.elts)[iexp]],
-                          &(((ngx_str_t *)match->expect.elts)[iexp]));
+        for (ngx_uint_t iuc = 0; iuc < umc->upstreams.nelts; iuc++) {
+            ngx_stream_upstream_srv_conf_t *usc = (((ngx_stream_upstream_srv_conf_t **)umc->upstreams.elts)[iuc]);
+            if (ngx_strcasecmp_str(&hc->upstream_name, &usc->host) == 0) {
+                hc->upstream = usc;
+                break;
+            }
         }
+        if (!hc->upstream) {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                    "\"health_check\" require upstream block \"%V\"", &hc->upstream_name);
+            return NGX_ERROR;
+        }
+
+        if (hc->match_name.len) {
+            for (ngx_uint_t imatch = 0; imatch < hmc->matches.nelts; imatch ++) {
+                ngx_healthcheck_stream_match_t *match =
+                        &(((ngx_healthcheck_stream_match_t *)hmc->matches.elts)[imatch]);
+                if (ngx_strcasecmp_str(&hc->match_name, &match->name) == 0) {
+                    hc->match = match;
+                    break;
+                }
+            }
+            if (!hc->match) {
+                ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                        "\"health_check\" require match block \"%V\"", &hc->match_name);
+                return NGX_ERROR;
+            }
+        }
+
     }
+
+    _hc_stream_main_dump(cf->log, hmc);
+
     return NGX_OK;
 }
 
@@ -627,64 +675,44 @@ static void *_hc_stream_create_main_conf(ngx_conf_t *cf)
     return mc;
 }
 
-static void *_hc_stream_create_srv_conf(ngx_conf_t *cf)
-{
-    ngx_healthcheck_stream_srv_t *sc = ngx_pcalloc(cf->pool, sizeof(ngx_healthcheck_stream_srv_t));
-    if (!sc) {
-        ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "ngx_pcalloc allocation failed");
-        return NULL;
-    }
-    *sc = (ngx_healthcheck_stream_srv_t) {
-        .is_present = 0,
-        .interval   = 5000,
-        .jitter     = 0,
-        .fails      = 1,
-        .passes     = 1,
-        .mandatory  = 0,
-        .persistent = 0,
-        .match_name      = ngx_null_string,
-        .port       = NGX_CONF_UNSET_UINT,
-        .type       = ngx_null_string
-    };
-    return sc;
-}
-
-static char *_hc_stream_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
-{
-    ngx_healthcheck_stream_main_t  *mc = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_healthcheck_module);
-    ngx_stream_core_srv_conf_t    *csc = ngx_stream_conf_get_module_srv_conf(cf, ngx_stream_core_module);
-    ngx_healthcheck_stream_srv_t   *sc = child;
-
-    if (sc->is_present) {
-        ngx_healthcheck_stream_hc_t *hcc = ngx_array_push(&mc->healthchecks);
-        if (!hcc) {
-            return "memory allocation error on merge_loc_conf processing";
-        }
-        *hcc = (ngx_healthcheck_stream_hc_t) { .srv_core = csc, .opts = sc };
-        if (sc->match_name.len) {
-            ngx_uint_t imatch = 0;
-            for (; imatch < mc->matches.nelts; imatch ++) {
-                ngx_healthcheck_stream_match_t *match = &(((ngx_healthcheck_stream_match_t *)mc->matches.elts)[imatch]);
-                if (!ngx_strcmp_str(&match->name, &sc->match_name)) {
-                    hcc->match    = match;
-                    break;
-                }
-            }
-            if (imatch == mc->matches.nelts) {
-                return "\"match_name\" argument present, but no according match block found";
-            }
-        }
-    }
-    return NGX_CONF_OK;
-}
-
 static char *
 _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
-    ngx_healthcheck_stream_srv_t *lc = conf;
+    ngx_healthcheck_stream_main_t *mc  = conf;
+    ngx_stream_core_srv_conf_t    *csc = ngx_stream_conf_get_module_srv_conf(cf, ngx_stream_core_module);
+
+    if (mc->healthchecks.nelts) {
+        ngx_healthcheck_stream_hc_t *hcc_prev =
+                &((ngx_healthcheck_stream_hc_t *)mc->healthchecks.elts)[mc->healthchecks.nelts - 1];
+        if (hcc_prev->csc == csc) {
+            return "second \"health_check\" directive on the same server";
+        }
+    }
+
+    ngx_healthcheck_stream_hc_t *hc = ngx_array_push(&mc->healthchecks);
+    if (!hc) {
+        return "memory allocation error at \"health_check\" directive handler";
+    }
+    *hc = (ngx_healthcheck_stream_hc_t) {
+        .type          = NGX_HEALTHCHECK_PROTO_UNSET,
+        .interval      = 5000,
+        .jitter        = 0,
+        .fails         = 1,
+        .passes        = 1,
+        .mandatory     = 0,
+        .persistent    = 0,
+        .port          = NGX_CONF_UNSET_UINT,
+
+        .match_name    = ngx_null_string,
+        .upstream_name = ngx_null_string,
+
+        .match         = NULL,
+        .upstream      = NULL,
+        .csc           = csc
+    };
 
     ngx_str_t *params = cf->args->elts;
-    ngx_uint_t nelts = cf->args->nelts;
+    ngx_uint_t nelts  = cf->args->nelts;
 
     for (ngx_uint_t iarg = 1; iarg < nelts; iarg++) {
         ngx_str_t key = ngx_null_string;
@@ -704,39 +732,53 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
             key = params[iarg];
         }
 
-        if (!ngx_strcmp_ntchar(&key, "interval") && val.len) {
-            if ((lc->interval = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
-                return "unexpected value for \"interval\" argument";
+        if (!ngx_strcmp_ntchar(&key, "type")) {
+            if (val.len && !ngx_strcmp_ntchar(&val, "udp")) {
+                hc->type = NGX_HEALTHCHECK_PROTO_UDP;
+            } else if (val.len && !ngx_strcmp_ntchar(&val, "tcp")) {
+                hc->type = NGX_HEALTHCHECK_PROTO_TCP;
+            } else if (val.len && !ngx_strcmp_ntchar(&val, "tls")) {
+                hc->type = NGX_HEALTHCHECK_PROTO_TLS;
+            } else {
+                return "incorrect value for \"type\" argument: should be udp/tcp/tls on STREAM context";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "jitter") && val.len) {
-            if ((lc->jitter = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
-                return "unexpected value for \"jitter\" argument";
+        } else if (!ngx_strcmp_ntchar(&key, "interval")) {
+            if (!val.len || (hc->interval = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
+                return "incorrect value for \"interval\" argument";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "fails") && val.len) {
-            if ((lc->fails = ngx_atoi(val.data, val.len)) == (ngx_msec_t) NGX_ERROR) {
-                return "unexpected value for \"fails\" argument";
+        } else if (!ngx_strcmp_ntchar(&key, "jitter")) {
+            if (!val.len || (hc->jitter = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
+                return "incorrect value for \"jitter\" argument";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "passes") && val.len) {
-            if ((lc->passes = ngx_atoi(val.data, val.len)) == (ngx_msec_t) NGX_ERROR) {
-                return "unexpected value for \"passes\" argument";
+        } else if (!ngx_strcmp_ntchar(&key, "fails")) {
+            if (!val.len || (hc->fails = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
+                return "incorrect value for \"fails\" argument";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "mandatory") && !val.len) {
-            lc->mandatory = 1;
-
-        } else if (!ngx_strcmp_ntchar(&key, "persistent") && !val.len) {
-            lc->persistent = 1;
-
-        } else if (!ngx_strcmp_ntchar(&key, "match_name") && val.len) {
-            if (ngx_strdup_ntchar(cf->pool, &lc->match_name, (char *)val.data) == NGX_ERROR) {
-                return "memory allocation error while \"match\" directive processing";
+        } else if (!ngx_strcmp_ntchar(&key, "passes")) {
+            if (!val.len || (hc->passes = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
+                return "incorrect value for \"passes\" argument";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "port") && val.len) {
-            if ((lc->port = ngx_atoi(val.data, val.len)) == (ngx_msec_t) NGX_ERROR) {
-                return "unexpected value for \"port\" argument";
+        } else if (!ngx_strcmp_ntchar(&key, "mandatory")) {
+            if (val.len) {
+                return "no value expected for \"mandatory\" directive";
             }
-        } else if (!ngx_strcmp_ntchar(&key, "type") && val.len) {
-            if (ngx_strdup_ntchar(cf->pool, &lc->type, (char *)val.data) == NGX_ERROR) {
-                return "memory allocation error while \"type\" directive processing";
+            hc->mandatory = 1;
+        } else if (!ngx_strcmp_ntchar(&key, "persistent")) {
+            if (val.len) {
+                return "no value expected for \"persistent\" directive";
+            }
+            hc->persistent = 1;
+        } else if (!ngx_strcmp_ntchar(&key, "port")) {
+            if (!val.len || (hc->port = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
+                return "incorrect value for \"port\" argument";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "match")) {
+            if (!val.len || ngx_strdup_ntchar(cf->pool, &hc->match_name, (char *)val.data) == NGX_ERROR) {
+                return "incorrect value/processing error for \"match\" directive";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "upstream")) {
+            if (!val.len || ngx_strdup_ntchar(cf->pool, &hc->upstream_name, (char *)val.data) == NGX_ERROR) {
+                return "incorrect value/processing error for \"upstream\" directive";
             }
         } else {
             static char errbuf[64];
@@ -744,7 +786,14 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
             return errbuf;
         }
     }
-    lc->is_present = 1;
+
+    if (hc->type == NGX_HEALTHCHECK_PROTO_UNSET) {
+        return "\"type\" argument is mandatory and should be udp/tcp/tls on STREAM context";
+    }
+    if (!hc->upstream_name.len) {
+        return "\"upstream\" argument is mandatory and should be valid name of upstream block on STREAM context";
+    }
+
     return NGX_CONF_OK;
 }
 
@@ -840,7 +889,7 @@ ngx_command_t ngx_healthcheck_conf_stream_directives[] = {
     { ngx_string("health_check"),
       NGX_STREAM_SRV_CONF | NGX_CONF_1MORE,
       _hc_stream_directive_health_check,
-      NGX_STREAM_SRV_CONF_OFFSET,
+      NGX_HTTP_MAIN_CONF_OFFSET,
       0,
       NULL },
     { ngx_string("match"),
@@ -853,12 +902,12 @@ ngx_command_t ngx_healthcheck_conf_stream_directives[] = {
 };
 
 ngx_stream_module_t ngx_healthcheck_conf_stream = {
-    _hc_stream_preconfiguration,    /* preconfiguration            */
+    NULL,                           /* preconfiguration            */
     _hc_stream_postconfiguration,   /* postconfiguration           */
     _hc_stream_create_main_conf,    /* create main configuration   */
     NULL,                           /* init main configuration     */
-    _hc_stream_create_srv_conf,     /* create server configuration */
-    _hc_stream_merge_srv_conf       /* merge server configuration  */
+    NULL,                           /* create server configuration */
+    NULL                            /* merge server configuration  */
 };
 
 
