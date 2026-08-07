@@ -61,7 +61,7 @@ extern ngx_module_t ngx_http_healthcheck_module;
 extern ngx_module_t ngx_http_proxy_module;
 
 
-void _hc_http_main_dump(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
+void _hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
 {
     const char *cmp_names[6] = { " ", "!", "=", "!=", "~", "!~" };
 
@@ -144,8 +144,8 @@ static ngx_int_t _hc_http_postconfiguration(ngx_conf_t *cf)
 
         if (!uc || !uc->upstream || !(uc->upstream->flags & NGX_HTTP_UPSTREAM_CREATE) ) {
             ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                    "_hc_http_postconfiguration:: "
-                    "\"health_check\" directive require local \"proxy_pass\" with valid \"upstream\" block");
+                    "\"health_check\" directive require local \"proxy_pass\" with valid \"upstream\" block"
+                    " in %V:%ui", &hc->cf_file, hc->cf_line);
             return NGX_ERROR;
         }
         hc->upstream = uc->upstream;
@@ -160,14 +160,14 @@ static ngx_int_t _hc_http_postconfiguration(ngx_conf_t *cf)
             }
             if (!hc->match) {
                 ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                        "_hc_http_postconfiguration:: "
-                        "\"health_check\" require match block \"%V\"", &hc->match_name);
+                        "\"health_check\" require match block \"%V\""
+                        " in %V:%ui", &hc->match_name, hc->cf_file, hc->cf_line);
                 return NGX_ERROR;
             }
         }
     }
 
-    _hc_http_main_dump(cf->log, hmc);
+    _hc_http_dbg_main(cf->log, hmc);
 
     return NGX_OK;
 }
@@ -222,6 +222,9 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         .persistent = 0,
         .port       = NGX_CONF_UNSET_UINT,
         .keepalive  = 0,
+
+        .cf_file    = &cf->conf_file->file.name,
+        .cf_line    =  cf->conf_file->line,
 
         .match_name = ngx_null_string,
         .match      = NULL,
@@ -565,7 +568,7 @@ ngx_http_module_t ngx_healthcheck_conf_http = {
 
 extern ngx_module_t ngx_stream_healthcheck_module;
 
-void _hc_stream_main_dump(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
+void _hc_stream_dbg_main(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
 {
     const char *cmp_names[6] = { " ", "!", "=", "!=", "~", "!~" };
 
@@ -629,13 +632,16 @@ static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
         for (ngx_uint_t iuc = 0; iuc < umc->upstreams.nelts; iuc++) {
             ngx_stream_upstream_srv_conf_t *usc = (((ngx_stream_upstream_srv_conf_t **)umc->upstreams.elts)[iuc]);
             if (ngx_strcasecmp_str(&hc->upstream_name, &usc->host) == 0) {
-                hc->upstream = usc;
-                break;
+                if (usc->flags & NGX_STREAM_UPSTREAM_CREATE) {
+                    hc->upstream = usc;
+                    break;
+                }
             }
         }
         if (!hc->upstream) {
             ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                    "\"health_check\" require upstream block \"%V\"", &hc->upstream_name);
+                    "\"health_check\" directive require upstream block \"%V\""
+                    " in %V:%ui", &hc->upstream_name, hc->cf_file, hc->cf_line);
             return NGX_ERROR;
         }
 
@@ -650,14 +656,14 @@ static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
             }
             if (!hc->match) {
                 ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                        "\"health_check\" require match block \"%V\"", &hc->match_name);
+                        "\"health_check\" require match block \"%V\""
+                        " in %V:%ui", &hc->match_name, hc->cf_file, hc->cf_line);
                 return NGX_ERROR;
             }
         }
-
     }
 
-    _hc_stream_main_dump(cf->log, hmc);
+    _hc_stream_dbg_main(cf->log, hmc);
 
     return NGX_OK;
 }
@@ -705,6 +711,9 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
 
         .match_name    = ngx_null_string,
         .upstream_name = ngx_null_string,
+
+        .cf_file       = &cf->conf_file->file.name,
+        .cf_line       =  cf->conf_file->line,
 
         .match         = NULL,
         .upstream      = NULL,
@@ -909,7 +918,3 @@ ngx_stream_module_t ngx_healthcheck_conf_stream = {
     NULL,                           /* create server configuration */
     NULL                            /* merge server configuration  */
 };
-
-
-
-
