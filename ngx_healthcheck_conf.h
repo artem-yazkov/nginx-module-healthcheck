@@ -27,6 +27,14 @@
 #define NGX_HEALTHCHECK_CMP_LK          4   /* like        */
 #define NGX_HEALTHCHECK_CMP_NL          5   /* not like    */
 
+
+
+typedef struct ngx_healthcheck_upstream_capnode_s {
+    ngx_rbtree_node_t  node;
+    ngx_uint_t         cap;
+} ngx_healthcheck_upstream_capnode_t;
+
+
 typedef struct ngx_healthcheck_http_match_s {
     ngx_str_t     name;
     ngx_array_t   stat_codes_min;
@@ -63,11 +71,12 @@ typedef struct ngx_healthcheck_http_hc_s {
 } ngx_healthcheck_http_hc_t;
 
 typedef struct ngx_healthcheck_http_main_s {
-    ngx_array_t   healthchecks;
-    ngx_array_t   matches;
-    ngx_rbtree_t  upstreams_cap;
-    ngx_array_t   reqmngs;
-    ngx_ssl_t     ssl;
+    ngx_array_t       healthchecks;
+    ngx_array_t       matches;
+    ngx_rbtree_t      upstreams_cap;
+    ngx_rbtree_node_t upstreams_cap_se;
+    ngx_array_t       reqmngs;
+    ngx_ssl_t         ssl;
 } ngx_healthcheck_http_main_t;
 
 
@@ -102,11 +111,12 @@ typedef struct ngx_healthcheck_stream_hc_s {
 } ngx_healthcheck_stream_hc_t;
 
 typedef struct ngx_healthcheck_stream_main_s {
-    ngx_array_t   healthchecks;
-    ngx_array_t   matches;
-    ngx_rbtree_t  upstreams_cap;
-    ngx_array_t   reqmngs;
-    ngx_ssl_t     ssl;
+    ngx_array_t       healthchecks;
+    ngx_array_t       matches;
+    ngx_rbtree_t      upstreams_cap;
+    ngx_rbtree_node_t upstreams_cap_se;
+    ngx_array_t       reqmngs;
+    ngx_ssl_t         ssl;
 } ngx_healthcheck_stream_main_t;
 
 #endif

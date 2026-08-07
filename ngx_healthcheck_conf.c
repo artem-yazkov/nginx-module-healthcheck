@@ -52,6 +52,49 @@ ngx_int_t ngx_strcasecmp_str(ngx_str_t *left, ngx_str_t *right)
     }
 }
 
+ngx_healthcheck_upstream_capnode_t *
+ngx_healthcheck_ucn_insuni(ngx_pool_t *pool, ngx_rbtree_t *tree, void *upstream)
+{
+    ngx_rbtree_key_t    search_key = (ngx_rbtree_key_t) upstream;
+    ngx_rbtree_node_t  *node = tree->root;
+    ngx_rbtree_node_t  *sentinel = tree->sentinel;
+
+    while (node != sentinel) {
+        if (search_key == node->key) {
+            return (ngx_healthcheck_upstream_capnode_t *) node;
+        }
+        node = (search_key < node->key) ? node->left : node->right;
+    }
+
+    ngx_healthcheck_upstream_capnode_t *item = ngx_pcalloc(pool, sizeof(ngx_healthcheck_upstream_capnode_t));
+    if (item == NULL) {
+        return NULL;
+    }
+
+    item->node.key = search_key;
+    item->cap      = 0;
+
+    ngx_rbtree_insert(tree, &item->node);
+    return item;
+}
+
+ngx_healthcheck_upstream_capnode_t *
+ngx_healthcheck_ucn_find(ngx_rbtree_t *tree, void *upstream)
+{
+    ngx_rbtree_key_t    search_key = (ngx_rbtree_key_t) upstream;
+    ngx_rbtree_node_t  *node = tree->root;
+    ngx_rbtree_node_t  *sentinel = tree->sentinel;
+
+    while (node != sentinel) {
+        if (search_key == node->key) {
+            return (ngx_healthcheck_upstream_capnode_t *) node;
+        }
+        node = (search_key < node->key) ? node->left : node->right;
+    }
+    return NULL;
+}
+
+
 /* =================================================================== */
 /* ==================== HTTP MODULE CONFIGURATION ==================== */
 /* =================================================================== */
@@ -98,20 +141,21 @@ void _hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
     for (ngx_uint_t ihc = 0; ihc < hmc->healthchecks.nelts; ihc ++) {
         ngx_healthcheck_http_hc_t *hc = &(((ngx_healthcheck_http_hc_t *)hmc->healthchecks.elts)[ihc]);
         ngx_log_error(NGX_LOG_WARN, log, 0,
-                "-> HTTP health_check directive:\n"
-                "    -> type:           %ui (%s)\n"
-                "    -> interval:       %M      \n"
-                "    -> jitter:         %M      \n"
-                "    -> fails:          %ui     \n"
-                "    -> passes:         %ui     \n"
-                "    -> mandatory:      %ui     \n"
-                "    -> persistent:     %ui     \n"
-                "    -> port:           %ui     \n"
-                "    -> uri:          \"%V\"    \n"
-                "    -> keepalive:      %M      \n"
-                "    -> match:        \"%V\"    \n"
-                "    -> upstream:     \"%V\"    \n"
-                "    -> location:     \"%V\"    \n",
+                "-> HTTP health_check directive:          \n"
+                "    -> type:             %ui (%s)        \n"
+                "    -> interval:         %M              \n"
+                "    -> jitter:           %M              \n"
+                "    -> fails:            %ui             \n"
+                "    -> passes:           %ui             \n"
+                "    -> mandatory:        %ui             \n"
+                "    -> persistent:       %ui             \n"
+                "    -> port:             %ui             \n"
+                "    -> uri:            \"%V\"            \n"
+                "    -> keepalive:        %M              \n"
+                "    -> match:          \"%V\"            \n"
+                "    -> upstream:       \"%V\" (cap: %ui) \n"
+                "    -> upstream capid:   %ui             \n"
+                "    -> location:       \"%V\"            \n",
 
                 hc->type, hc->type >= type_length ? "UNEXPECTED" : type_names[hc->type],
                 hc->interval,
@@ -124,7 +168,8 @@ void _hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
                &hc->uri,
                 hc->keepalive,
                 hc->match ? &hc->match->name : &((ngx_str_t) ngx_string("no match set")),
-               &hc->upstream->host,
+               &hc->upstream->host, ngx_healthcheck_ucn_find(&hmc->upstreams_cap, hc->upstream)->cap,
+                hc->upstream_capid,
                &hc->clc->name);
     }
 }
@@ -165,6 +210,14 @@ static ngx_int_t _hc_http_postconfiguration(ngx_conf_t *cf)
                 return NGX_ERROR;
             }
         }
+
+        ngx_healthcheck_upstream_capnode_t *capnode =
+                ngx_healthcheck_ucn_insuni(cf->pool, &hmc->upstreams_cap, hc->upstream);
+        if (!capnode) {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "postconfiguration:: error with creation an internal index");
+            return NGX_ERROR;
+        }
+        hc->upstream_capid = capnode->cap++;
     }
 
     _hc_http_dbg_main(cf->log, hmc);
@@ -181,6 +234,7 @@ static void *_hc_http_create_main_conf(ngx_conf_t *cf)
     }
     ngx_int_t rh = ngx_array_init(&mc->healthchecks, cf->pool, 4, sizeof(ngx_healthcheck_http_hc_t));
     ngx_int_t rm = ngx_array_init(&mc->matches,      cf->pool, 4, sizeof(ngx_healthcheck_http_match_t));
+    ngx_rbtree_init(&mc->upstreams_cap, &mc->upstreams_cap_se, ngx_rbtree_insert_value);
 
     if ((rh != NGX_OK) || (rm != NGX_OK)) {
         ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "ngx_array_init failed");
@@ -592,17 +646,19 @@ void _hc_stream_dbg_main(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
     for (ngx_uint_t ihc = 0; ihc < hmc->healthchecks.nelts; ihc ++) {
         ngx_healthcheck_stream_hc_t *hc = &(((ngx_healthcheck_stream_hc_t *)hmc->healthchecks.elts)[ihc]);
         ngx_log_error(NGX_LOG_WARN, log, 0,
-                "-> STREAM health_check directive:\n"
-                "    -> type:           %ui (%s)\n"
-                "    -> interval:       %M      \n"
-                "    -> jitter:         %M      \n"
-                "    -> fails:          %ui     \n"
-                "    -> passes:         %ui     \n"
-                "    -> mandatory:      %ui     \n"
-                "    -> persistent:     %ui     \n"
-                "    -> port:           %ui     \n"
-                "    -> match:        \"%V\"    \n"
-                "    -> upstream:     \"%V\"    \n",
+                "-> STREAM health_check directive:        \n"
+                "    -> type:             %ui (%s)        \n"
+                "    -> interval:         %M              \n"
+                "    -> jitter:           %M              \n"
+                "    -> fails:            %ui             \n"
+                "    -> passes:           %ui             \n"
+                "    -> mandatory:        %ui             \n"
+                "    -> persistent:       %ui             \n"
+                "    -> port:             %ui             \n"
+                "    -> match:          \"%V\"            \n"
+                "    -> upstream:       \"%V\" (cap: %ui) \n"
+                "    -> upstream capid:   %ui             \n",
+
 
                 hc->type, hc->type >= type_length ? "UNEXPECTED" : type_names[hc->type],
                 hc->interval,
@@ -613,7 +669,8 @@ void _hc_stream_dbg_main(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
                 hc->persistent,
                 hc->port,
                 hc->match ? &hc->match->name : &((ngx_str_t) ngx_string("no match set")),
-               &hc->upstream->host);
+               &hc->upstream->host, ngx_healthcheck_ucn_find(&hmc->upstreams_cap, hc->upstream)->cap,
+                hc->upstream_capid);
     }
 }
 
@@ -661,6 +718,14 @@ static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
                 return NGX_ERROR;
             }
         }
+
+        ngx_healthcheck_upstream_capnode_t *capnode =
+                ngx_healthcheck_ucn_insuni(cf->pool, &hmc->upstreams_cap, hc->upstream);
+        if (!capnode) {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "postconfiguration:: error with creation an internal index");
+            return NGX_ERROR;
+        }
+        hc->upstream_capid = capnode->cap++;
     }
 
     _hc_stream_dbg_main(cf->log, hmc);
@@ -677,6 +742,7 @@ static void *_hc_stream_create_main_conf(ngx_conf_t *cf)
     }
     ngx_array_init(&mc->healthchecks, cf->pool, 4, sizeof(ngx_healthcheck_stream_hc_t));
     ngx_array_init(&mc->matches,      cf->pool, 4, sizeof(ngx_healthcheck_stream_match_t));
+    ngx_rbtree_init(&mc->upstreams_cap, &mc->upstreams_cap_se, ngx_rbtree_insert_value);
 
     return mc;
 }
