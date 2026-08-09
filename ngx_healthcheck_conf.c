@@ -1,4 +1,3 @@
-
 #include "ngx_healthcheck_conf.h"
 
 
@@ -94,6 +93,7 @@ ngx_healthcheck_uphc_insert(ngx_pool_t *pool, ngx_rbtree_t *tree, void *upstream
 
 extern ngx_module_t ngx_http_healthcheck_module;
 extern ngx_module_t ngx_http_proxy_module;
+static ngx_uint_t   ngx_http_generation;
 
 
 void _hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
@@ -214,10 +214,25 @@ static ngx_int_t _hc_http_postconfiguration(ngx_conf_t *cf)
 
         if (!ngx_healthcheck_uphc_insert(cf->pool, &hmc->upstreams_hcs, hc->upstream, hc)) {
             ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "postconfiguration:: error with creation an internal index");
+            return NGX_ERROR;
         }
     }
 
     //_hc_http_dbg_main(cf->log, hmc);
+
+    ngx_shm_zone_t *shm = ngx_shared_memory_add(
+            cf,
+           &(ngx_str_t) ngx_string("http_healthcheck_zone"),
+           (1024 * 1024) + ngx_http_generation * ngx_pagesize,
+            &ngx_http_healthcheck_module);
+    if (!shm) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "postconfiguration:: can't create SHM Zone");
+        return NGX_ERROR;
+    }
+    shm->init = ngx_hc_init_zone;
+    shm->data = NULL;
+    hmc->shm  = shm;
+    ngx_http_generation++;
 
     return NGX_OK;
 }
@@ -618,6 +633,7 @@ ngx_http_module_t ngx_healthcheck_conf_http = {
 /* ===================================================================== */
 
 extern ngx_module_t ngx_stream_healthcheck_module;
+static ngx_uint_t   ngx_stream_generation;
 
 void _hc_stream_dbg_main(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
 {
@@ -727,7 +743,20 @@ static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
         }
     }
 
-    _hc_stream_dbg_main(cf->log, hmc);
+    //_hc_stream_dbg_main(cf->log, hmc);
+    ngx_shm_zone_t *shm = ngx_shared_memory_add(
+            cf,
+           &(ngx_str_t) ngx_string("stream_healthcheck_zone"),
+           (1024 * 1024) + ngx_stream_generation * ngx_pagesize,
+            &ngx_stream_healthcheck_module);
+    if (!shm) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "postconfiguration:: can't create SHM Zone");
+        return NGX_ERROR;
+    }
+    shm->init = ngx_hc_init_zone;
+    shm->data = NULL;
+    hmc->shm  = shm;
+    ngx_stream_generation++;
 
     return NGX_OK;
 }

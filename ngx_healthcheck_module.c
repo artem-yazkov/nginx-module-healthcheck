@@ -1,10 +1,59 @@
 #include "ngx_healthcheck_conf.h"
 #include "ngx_healthcheck_requests.h"
 
-
-
 ngx_module_t ngx_http_healthcheck_module;
 ngx_module_t ngx_stream_healthcheck_module;
+
+static void
+ngx_http_shm_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
+{
+    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "ngx_http_shm_walk");
+    ngx_hc_peer_ref_t ref = {0};
+    ref.interval = 5000;
+
+    ngx_healthcheck_http_main_t *hmc = walk_ctx;
+    for (ngx_rbtree_node_t *rbnode = ngx_rbtree_min(hmc->upstreams_hcs.root, hmc->upstreams_hcs.sentinel);
+                            rbnode;
+                            rbnode = ngx_rbtree_next(&hmc->upstreams_hcs, rbnode)
+        ) {
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                "-> HTTP upstream name \"%V\"", &((ngx_http_upstream_srv_conf_t *) rbnode->key)->host);
+
+        ngx_http_upstream_srv_conf_t  *usc = (ngx_http_upstream_srv_conf_t *) rbnode->key;
+        ngx_http_upstream_rr_peers_t  *peers;
+        ngx_http_upstream_rr_peer_t   *peer;
+
+        peers = usc->peer.data;
+        if (peers == NULL) {
+            return;
+        }
+#if (NGX_HTTP_UPSTREAM_ZONE)
+        if (usc->shm_zone) {
+            ngx_http_upstream_rr_peers_rlock(peers);
+        }
+#endif
+        ref.name = &usc->host;
+
+        for (peer = peers->peer; peer; peer = peer->next) {
+            ref.sockaddr = peer->sockaddr;
+            ref.socklen = peer->socklen;
+            cb(&ref, cb_data);
+        }
+
+        if (peers->next) {
+            for (peer = peers->next->peer; peer; peer = peer->next) {
+                ref.sockaddr = peer->sockaddr;
+                ref.socklen = peer->socklen;
+                cb(&ref, cb_data);
+            }
+        }
+#if (NGX_HTTP_UPSTREAM_ZONE)
+        if (usc->shm_zone) {
+            ngx_http_upstream_rr_peers_unlock(peers);
+        }
+#endif
+    }
+}
 
 /* ==================== HTTP MODULE CALLBACKS ==================== */
 
@@ -23,27 +72,36 @@ ngx_http_healthcheck_init_module(ngx_cycle_t *cycle)
 static ngx_int_t
 ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
 {
-    ngx_healthcheck_http_main_t *mc = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_healthcheck_module);
+    ngx_healthcheck_http_main_t *hmc = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_healthcheck_module);
 
-    if (ngx_ssl_create(&mc->ssl, NGX_SSL_TLSv1_2 | NGX_SSL_TLSv1_3, NULL) != NGX_OK) {
+    if (ngx_ssl_create(&hmc->ssl, NGX_SSL_TLSv1_2 | NGX_SSL_TLSv1_3, NULL) != NGX_OK) {
         ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "ngx_http_healthcheck_init_process:: ngx_ssl_create() failed");
         return NGX_ERROR;
     }
-    SSL_CTX_set_verify(mc->ssl.ctx, SSL_VERIFY_NONE, NULL);
+    SSL_CTX_set_verify(hmc->ssl.ctx, SSL_VERIFY_NONE, NULL);
+
+    hmc->shm_run = (ngx_hc_run_t) {
+        .zone     = hmc->shm,
+        .walk     = ngx_http_shm_walk,
+        .walk_ctx = hmc
+    };
+    ngx_hc_start_timers(cycle, &hmc->shm_run);
 
     return NGX_OK;
 
-    ngx_int_t rr = ngx_array_init(&mc->reqmngs, cycle->pool, 16, sizeof(ngx_healthcheck_reqmng_t *));
-    if (rr != NGX_OK) {
-        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "ngx_array_init failed");
-        return NGX_ERROR;
-    }
+
+#if 0
+//    ngx_int_t rr = ngx_array_init(&mc->reqmngs, cycle->pool, 16, sizeof(ngx_healthcheck_reqmng_t *));
+//    if (rr != NGX_OK) {
+//        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "ngx_array_init failed");
+//        return NGX_ERROR;
+//    }
 
     /* ============ */
 
     ngx_healthcheck_reqmng_conf_t reqmng_conf = {
         .cycle       = cycle,
-        .ssl         = &mc->ssl,
+        .ssl         = &hmc->ssl,
         .module_type = NGX_HTTP_MODULE,
         .proto_type  = NGX_HEALTHCHECK_PROTO_UDP
     };
@@ -82,13 +140,15 @@ ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
 
     /* ============ */
 
-    ngx_healthcheck_reqmng_t **reqmng = ngx_array_push(&mc->reqmngs);
+    ngx_healthcheck_reqmng_t **reqmng = ngx_array_push(&hmc->reqmngs);
     if (!reqmng) {
         ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "memory allocation error on ngx_http_healthcheck_init_process processing");
     }
     if (ngx_healthcheck_reqmng_init(reqmng, &reqmng_conf) != NGX_OK) {
         return NGX_ERROR;
     }
+#endif
+
     return NGX_OK;
 }
 
@@ -121,6 +181,57 @@ ngx_http_healthcheck_exit_master(ngx_cycle_t *cycle)
 
 /* ==================== STREAM MODULE CALLBACKS ==================== */
 
+static void
+ngx_stream_shm_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
+{
+    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "ngx_stream_shm_walk");
+    ngx_hc_peer_ref_t ref = {0};
+    ref.interval = 5000;
+
+    ngx_healthcheck_stream_main_t *hmc = walk_ctx;
+    for (ngx_rbtree_node_t *rbnode = ngx_rbtree_min(hmc->upstreams_hcs.root, hmc->upstreams_hcs.sentinel);
+                            rbnode;
+                            rbnode = ngx_rbtree_next(&hmc->upstreams_hcs, rbnode)
+        ) {
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                "-> STREAM upstream name \"%V\"", &((ngx_stream_upstream_srv_conf_t *) rbnode->key)->host);
+
+        ngx_stream_upstream_srv_conf_t  *usc = (ngx_stream_upstream_srv_conf_t *) rbnode->key;
+        ngx_stream_upstream_rr_peers_t  *peers;
+        ngx_stream_upstream_rr_peer_t   *peer;
+
+        peers = usc->peer.data;
+        if (peers == NULL) {
+            return;
+        }
+#if (NGX_STREAM_UPSTREAM_ZONE)
+        if (usc->shm_zone) {
+            ngx_stream_upstream_rr_peers_rlock(peers);
+        }
+#endif
+        ref.name = &usc->host;
+
+        for (peer = peers->peer; peer; peer = peer->next) {
+            ref.sockaddr = peer->sockaddr;
+            ref.socklen = peer->socklen;
+            cb(&ref, cb_data);
+        }
+
+        if (peers->next) {
+            for (peer = peers->next->peer; peer; peer = peer->next) {
+                ref.sockaddr = peer->sockaddr;
+                ref.socklen = peer->socklen;
+                cb(&ref, cb_data);
+            }
+        }
+#if (NGX_STREAM_UPSTREAM_ZONE)
+        if (usc->shm_zone) {
+            ngx_stream_upstream_rr_peers_unlock(peers);
+        }
+#endif
+    }
+}
+
 static ngx_int_t
 ngx_stream_healthcheck_init_master(ngx_log_t *log)
 {
@@ -136,6 +247,21 @@ ngx_stream_healthcheck_init_module(ngx_cycle_t *cycle)
 static ngx_int_t
 ngx_stream_healthcheck_init_process(ngx_cycle_t *cycle)
 {
+    ngx_healthcheck_stream_main_t *hmc = ngx_stream_cycle_get_module_main_conf(cycle, ngx_stream_healthcheck_module);
+
+    if (ngx_ssl_create(&hmc->ssl, NGX_SSL_TLSv1_2 | NGX_SSL_TLSv1_3, NULL) != NGX_OK) {
+        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0, "ngx_stream_healthcheck_init_process:: ngx_ssl_create() failed");
+        return NGX_ERROR;
+    }
+    SSL_CTX_set_verify(hmc->ssl.ctx, SSL_VERIFY_NONE, NULL);
+
+    hmc->shm_run = (ngx_hc_run_t) {
+        .zone     = hmc->shm,
+        .walk     = ngx_stream_shm_walk,
+        .walk_ctx = hmc
+    };
+    ngx_hc_start_timers(cycle, &hmc->shm_run);
+
     return NGX_OK;
 }
 

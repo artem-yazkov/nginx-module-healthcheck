@@ -10,6 +10,8 @@
 #include <ngx_regex.h>
 #include <ngx_event_openssl.h>
 
+#include "ngx_healthcheck_shm.h"
+
 #define NGX_HEALTHCHECK_PROTO_UNSET     0
 #define NGX_HEALTHCHECK_PROTO_UDP       1
 #define NGX_HEALTHCHECK_PROTO_TCP       2
@@ -74,7 +76,8 @@ typedef struct ngx_healthcheck_http_main_s {
     ngx_array_t       matches;
     ngx_rbtree_t      upstreams_hcs;
     ngx_rbtree_node_t upstreams_hcs_se;
-    ngx_array_t       reqmngs;
+    ngx_shm_zone_t   *shm;
+    ngx_hc_run_t      shm_run;
     ngx_ssl_t         ssl;
 } ngx_healthcheck_http_main_t;
 
@@ -113,7 +116,8 @@ typedef struct ngx_healthcheck_stream_main_s {
     ngx_array_t       matches;
     ngx_rbtree_t      upstreams_hcs;
     ngx_rbtree_node_t upstreams_hcs_se;
-    ngx_array_t       reqmngs;
+    ngx_shm_zone_t   *shm;
+    ngx_hc_run_t      shm_run;
     ngx_ssl_t         ssl;
 } ngx_healthcheck_stream_main_t;
 
