@@ -742,6 +742,7 @@ ngx_hc_add_peer(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 static void
 ngx_hc_check_timer_handler(ngx_event_t *ev)
 {
+ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "hc: ngx_hc_check_timer_handler start", len, buf);
     ngx_hc_run_t       *run = ev->data;
     ngx_hc_shm_ctx_t   *ctx;
     ngx_slab_pool_t    *pool;
@@ -790,8 +791,10 @@ ngx_hc_check_timer_handler(ngx_event_t *ev)
     for (i = 0; i < n; i++) {
         ngx_hc_start_check(ctx, pool, batch[i]);
     }
+
 rearm:
     ngx_add_timer(ev, delay);
+ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "hc: ngx_hc_check_timer_handler rearm", len, buf);
 }
 
 /*
