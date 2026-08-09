@@ -66,7 +66,7 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_hc
 
     ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "http on_healthcheck: \"%*s\"", len, buf);
 
-    //ngx_hc_check_finished(ctx, pool, value, 1);
+    ngx_hc_check_finished(ctx, pool, value, 1);
 }
 
 /* ==================== HTTP MODULE CALLBACKS ==================== */
@@ -230,7 +230,7 @@ ngx_stream_healthcheck_init_process(ngx_cycle_t *cycle)
         .walk_ctx       = hmc,
         .on_healthcheck = ngx_stream_shm_on_healthcheck
     };
-    //ngx_hc_start_timers(cycle, &hmc->shm_run);
+    ngx_hc_start_timers(cycle, &hmc->shm_run);
 
     return NGX_OK;
 }
