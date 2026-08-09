@@ -1,15 +1,6 @@
 #ifndef NGX_HEALTHCHECK_SHM_H
 #define NGX_HEALTHCHECK_SHM_H
 
-//#include "ngx_healthcheck_conf.h"
-
-
-/*
- * ============================================================================
- * ngx_hc_core.h – public API of the healthcheck shared-memory core
- * ============================================================================
- */
-
 #ifndef _NGX_HC_CORE_H_INCLUDED_
 #define _NGX_HC_CORE_H_INCLUDED_
 
@@ -63,14 +54,19 @@ typedef void (*ngx_hc_peer_walk_pt)(void *walk_ctx,
                                     ngx_hc_peer_cb_pt cb,
                                     void *cb_data);
 
+typedef void (*ngx_hc_start_check_pt)(ngx_hc_shm_ctx_t *ctx,
+                                      ngx_slab_pool_t *pool,
+                                      ngx_hc_value_t *value);
+
 /*
  * Process-local runtime: one instance per module (http / stream).
  * Holds zone, walk callback and the two timers.
  */
 typedef struct {
     ngx_shm_zone_t         *zone;
-    ngx_hc_peer_walk_pt     walk;
+    ngx_hc_peer_walk_pt     on_walk;
     void                   *walk_ctx;
+    ngx_hc_start_check_pt   on_healthcheck;
     ngx_event_t             check_ev;
     ngx_event_t             reconcile_ev;
 } ngx_hc_run_t;

@@ -5,7 +5,7 @@ ngx_module_t ngx_http_healthcheck_module;
 ngx_module_t ngx_stream_healthcheck_module;
 
 static void
-ngx_http_shm_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
+ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
 {
     ngx_hc_peer_ref_t ref = {0};
     ref.interval = 5000;
@@ -54,6 +54,18 @@ ngx_http_shm_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
     }
 }
 
+static void
+ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_hc_value_t *value)
+{
+    u_char      buf[NGX_SOCKADDR_STRLEN];
+    ngx_uint_t  len = ngx_sock_ntop((struct sockaddr *) &value->sockaddr,
+                                     value->socklen, buf, sizeof(buf), 1);
+
+    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "http on_healthcheck: \"%*s\"", len, buf);
+
+    ngx_hc_check_finished(ctx, pool, value, 1);
+}
+
 /* ==================== HTTP MODULE CALLBACKS ==================== */
 
 static ngx_int_t
@@ -80,9 +92,10 @@ ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
     SSL_CTX_set_verify(hmc->ssl.ctx, SSL_VERIFY_NONE, NULL);
 
     hmc->shm_run = (ngx_hc_run_t) {
-        .zone     = hmc->shm,
-        .walk     = ngx_http_shm_walk,
-        .walk_ctx = hmc
+        .zone           = hmc->shm,
+        .on_walk        = ngx_http_shm_on_walk,
+        .walk_ctx       = hmc,
+        .on_healthcheck = ngx_http_shm_on_healthcheck
     };
     ngx_hc_start_timers(cycle, &hmc->shm_run);
 
@@ -255,9 +268,10 @@ ngx_stream_healthcheck_init_process(ngx_cycle_t *cycle)
     SSL_CTX_set_verify(hmc->ssl.ctx, SSL_VERIFY_NONE, NULL);
 
     hmc->shm_run = (ngx_hc_run_t) {
-        .zone     = hmc->shm,
-        .walk     = ngx_stream_shm_walk,
-        .walk_ctx = hmc
+        .zone           = hmc->shm,
+        .on_walk        = ngx_stream_shm_walk,
+        .walk_ctx       = hmc,
+        .on_healthcheck = NULL
     };
     //ngx_hc_start_timers(cycle, &hmc->shm_run);
 

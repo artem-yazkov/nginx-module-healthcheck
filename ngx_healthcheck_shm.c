@@ -36,14 +36,6 @@ ngx_uint_t ngx_stream_healthcheck_is_peer_down(
     return (peer->name.data[peer->name.len - 1] - '0') % 2;
 }
 
-/*
- * ============================================================================
- * ngx_hc_core.c – hash, timer tree, reconcile, schedulers
- * ============================================================================
- */
-
-//extern ngx_int_t  ngx_worker_processes;
-
 /* ------------------------------------------------------------------ */
 /*  Internal structures                                               */
 /* ------------------------------------------------------------------ */
@@ -790,7 +782,9 @@ ngx_hc_check_timer_handler(ngx_event_t *ev)
     ngx_shmtx_unlock(&ctx->timers->mutex);
 
     for (i = 0; i < n; i++) {
-        ngx_hc_start_check(ctx, pool, batch[i]);
+        if (run->on_healthcheck) {
+            run->on_healthcheck(ctx, pool, batch[i]);
+        }
     }
 
 rearm:
@@ -809,7 +803,7 @@ ngx_hc_reconcile_timer_handler(ngx_event_t *ev)
     ngx_slab_pool_t   *pool;
     ngx_msec_t         now, last, delay;
 
-    if (run->zone == NULL || run->walk == NULL) {
+    if (run->zone == NULL || run->on_walk == NULL) {
         goto rearm;
     }
 
@@ -834,7 +828,7 @@ ngx_hc_reconcile_timer_handler(ngx_event_t *ev)
     }
     ngx_shmtx_unlock(&ctx->hash->mutex);
 
-    ngx_hc_reconcile(ctx, pool, run->walk, run->walk_ctx);
+    ngx_hc_reconcile(ctx, pool, run->on_walk, run->walk_ctx);
 
 rearm:
     /* spread workers so they do not all wake on the same tick */
@@ -897,21 +891,6 @@ ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run)
 
     delay = NGX_HC_RECONCILE_INTERVAL + (ngx_pid * 17 + ngx_random()) % 1000;
     ngx_add_timer(&run->reconcile_ev, delay);
-}
-
-/*
- * Default stub; real TCP/HTTP probe replaces or overrides this.
- */
-void
-ngx_hc_start_check(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_hc_value_t *value)
-{
-    u_char      buf[NGX_SOCKADDR_STRLEN];
-    ngx_uint_t  len = ngx_sock_ntop((struct sockaddr *) &value->sockaddr,
-                                     value->socklen, buf, sizeof(buf), 1);
-
-    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "hc: ngx_hc_start_check (%*s)", len, buf);
-
-    ngx_hc_check_finished(ctx, pool, value, 1);
 }
 
 /* ================================================================== */
