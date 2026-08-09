@@ -450,45 +450,25 @@ static ngx_uint_t
 ngx_hc_timer_count_due_locked(ngx_hc_timer_tree_t *t, ngx_msec_t now,
                               ngx_uint_t limit)
 {
-    ngx_rbtree_node_t   *node, *sentinel, *next;
+    ngx_rbtree_node_t   *node, *sentinel;
     ngx_hc_timer_node_t *tn;
     ngx_uint_t           count = 0;
 
     sentinel = t->rbtree.sentinel;
-    node = t->rbtree.root;
-    if (node == sentinel) {
+    if (t->rbtree.root == sentinel) {
         return 0;
     }
 
-    while (node->left != sentinel) {
-        node = node->left;
-    }
-
-    while (node != sentinel && count < limit) {
+    for (node = ngx_rbtree_min(t->rbtree.root, sentinel);
+         node && count < limit;
+         node = ngx_rbtree_next(&t->rbtree, node))
+    {
         tn = (ngx_hc_timer_node_t *) node;
+
         if ((ngx_msec_t) tn->node.key > now) {
             break;
         }
         count++;
-
-        if (node->right != sentinel) {
-            node = node->right;
-            while (node->left != sentinel) {
-                node = node->left;
-            }
-        } else {
-            for ( ;; ) {
-                next = node->parent;
-                if (next == NULL) {
-                    return count;
-                }
-                if (next == sentinel || node == next->left) {
-                    node = next;
-                    break;
-                }
-                node = next;
-            }
-        }
     }
 
     return count;
