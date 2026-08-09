@@ -521,6 +521,9 @@ ngx_hc_timer_count_due_locked(ngx_hc_timer_tree_t *t, ngx_msec_t now,
         } else {
             for ( ;; ) {
                 next = node->parent;
+                if (next == NULL) {
+                    return count;
+                }
                 if (next == sentinel || node == next->left) {
                     node = next;
                     break;
@@ -742,7 +745,6 @@ ngx_hc_add_peer(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 static void
 ngx_hc_check_timer_handler(ngx_event_t *ev)
 {
-ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "hc: ngx_hc_check_timer_handler start", len, buf);
     ngx_hc_run_t       *run = ev->data;
     ngx_hc_shm_ctx_t   *ctx;
     ngx_slab_pool_t    *pool;
@@ -769,8 +771,7 @@ ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "hc: ngx_hc_check_timer_handler 
         goto rearm;
     }
 
-    due = ngx_hc_timer_count_due_locked(ctx->timers, now,
-                                        NGX_HC_DUE_COUNT_LIMIT);
+    due = ngx_hc_timer_count_due_locked(ctx->timers, now, NGX_HC_DUE_COUNT_LIMIT);
     if (due >= NGX_HC_DUE_COUNT_LIMIT) {
         delay = NGX_HC_CHECK_TICK_BUSY;
     }
@@ -794,7 +795,6 @@ ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "hc: ngx_hc_check_timer_handler 
 
 rearm:
     ngx_add_timer(ev, delay);
-ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "hc: ngx_hc_check_timer_handler rearm", len, buf);
 }
 
 /*
@@ -911,7 +911,7 @@ ngx_hc_start_check(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_hc_value_t 
 
     ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "hc: ngx_hc_start_check (%*s)", len, buf);
 
-    //ngx_hc_check_finished(ctx, pool, value, 1);
+    ngx_hc_check_finished(ctx, pool, value, 1);
 }
 
 /* ================================================================== */
