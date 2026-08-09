@@ -7,15 +7,14 @@ ngx_module_t ngx_stream_healthcheck_module;
 static void
 ngx_http_shm_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
 {
-    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "ngx_http_shm_walk");
     ngx_hc_peer_ref_t ref = {0};
     ref.interval = 5000;
-
     ngx_healthcheck_http_main_t *hmc = walk_ctx;
-    for (ngx_rbtree_node_t *rbnode = ngx_rbtree_min(hmc->upstreams_hcs.root, hmc->upstreams_hcs.sentinel);
-                            rbnode;
-                            rbnode = ngx_rbtree_next(&hmc->upstreams_hcs, rbnode)
-        ) {
+
+    ngx_rbtree_node_t *rbnode = hmc->upstreams_hcs.root == hmc->upstreams_hcs.sentinel ? NULL :
+            ngx_rbtree_min(hmc->upstreams_hcs.root, hmc->upstreams_hcs.sentinel);
+
+    for (; rbnode; rbnode = ngx_rbtree_next(&hmc->upstreams_hcs, rbnode)) {
         ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
                 "-> HTTP upstream name \"%V\"", &((ngx_http_upstream_srv_conf_t *) rbnode->key)->host);
 
@@ -187,12 +186,12 @@ ngx_stream_shm_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
     ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "ngx_stream_shm_walk");
     ngx_hc_peer_ref_t ref = {0};
     ref.interval = 5000;
-
     ngx_healthcheck_stream_main_t *hmc = walk_ctx;
-    for (ngx_rbtree_node_t *rbnode = ngx_rbtree_min(hmc->upstreams_hcs.root, hmc->upstreams_hcs.sentinel);
-                            rbnode;
-                            rbnode = ngx_rbtree_next(&hmc->upstreams_hcs, rbnode)
-        ) {
+
+    ngx_rbtree_node_t *rbnode = hmc->upstreams_hcs.root == hmc->upstreams_hcs.sentinel ? NULL :
+            ngx_rbtree_min(hmc->upstreams_hcs.root, hmc->upstreams_hcs.sentinel);
+
+    for (; rbnode; rbnode = ngx_rbtree_next(&hmc->upstreams_hcs, rbnode)) {
         ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
                 "-> STREAM upstream name \"%V\"", &((ngx_stream_upstream_srv_conf_t *) rbnode->key)->host);
 
@@ -260,7 +259,7 @@ ngx_stream_healthcheck_init_process(ngx_cycle_t *cycle)
         .walk     = ngx_stream_shm_walk,
         .walk_ctx = hmc
     };
-    ngx_hc_start_timers(cycle, &hmc->shm_run);
+    //ngx_hc_start_timers(cycle, &hmc->shm_run);
 
     return NGX_OK;
 }

@@ -790,7 +790,6 @@ ngx_hc_check_timer_handler(ngx_event_t *ev)
     for (i = 0; i < n; i++) {
         ngx_hc_start_check(ctx, pool, batch[i]);
     }
-
 rearm:
     ngx_add_timer(ev, delay);
 }

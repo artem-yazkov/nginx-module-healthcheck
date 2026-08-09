@@ -130,11 +130,10 @@ void _hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
                                   "PROTO_HTTP", "PROTO_HTTPS", "PROTO_GRPC", "PROTO_GRPCS" };
     const ngx_uint_t type_length = sizeof(type_names) / sizeof(type_names[0]);
 
+    ngx_rbtree_node_t *rbnode = hmc->upstreams_hcs.root == hmc->upstreams_hcs.sentinel ? NULL :
+            ngx_rbtree_min(hmc->upstreams_hcs.root, hmc->upstreams_hcs.sentinel);
 
-    for (ngx_rbtree_node_t *rbnode = ngx_rbtree_min(hmc->upstreams_hcs.root, hmc->upstreams_hcs.sentinel);
-                            rbnode;
-                            rbnode = ngx_rbtree_next(&hmc->upstreams_hcs, rbnode)
-        ) {
+    for (; rbnode; rbnode = ngx_rbtree_next(&hmc->upstreams_hcs, rbnode)) {
         ngx_log_error(NGX_LOG_WARN, log, 0,
                 "-> HTTP upstream name \"%V\"", &((ngx_http_upstream_srv_conf_t *) rbnode->key)->host);
         ngx_healthcheck_upstream_rbnode_t *hcs_node = (ngx_healthcheck_upstream_rbnode_t *)rbnode;
@@ -656,10 +655,10 @@ void _hc_stream_dbg_main(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
                                   "PROTO_HTTP", "PROTO_HTTPS", "PROTO_GRPC", "PROTO_GRPCS" };
     const ngx_uint_t type_length = sizeof(type_names) / sizeof(type_names[0]);
 
-    for (ngx_rbtree_node_t *rbnode = ngx_rbtree_min(hmc->upstreams_hcs.root, hmc->upstreams_hcs.sentinel);
-                            rbnode;
-                            rbnode = ngx_rbtree_next(&hmc->upstreams_hcs, rbnode)
-        ) {
+    ngx_rbtree_node_t *rbnode = hmc->upstreams_hcs.root == hmc->upstreams_hcs.sentinel ? NULL :
+            ngx_rbtree_min(hmc->upstreams_hcs.root, hmc->upstreams_hcs.sentinel);
+
+    for (; rbnode; rbnode = ngx_rbtree_next(&hmc->upstreams_hcs, rbnode)) {
         ngx_log_error(NGX_LOG_WARN, log, 0,
                 "-> STREAM upstream name \"%V\"", &((ngx_stream_upstream_srv_conf_t *) rbnode->key)->host);
         ngx_healthcheck_upstream_rbnode_t *hcs_node = (ngx_healthcheck_upstream_rbnode_t *)rbnode;
