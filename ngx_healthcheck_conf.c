@@ -744,6 +744,7 @@ static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
     }
 
     //_hc_stream_dbg_main(cf->log, hmc);
+
     ngx_shm_zone_t *shm = ngx_shared_memory_add(
             cf,
            &(ngx_str_t) ngx_string("stream_healthcheck_zone"),

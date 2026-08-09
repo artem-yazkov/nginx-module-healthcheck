@@ -324,9 +324,11 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
         ngx_slab_free(pool, node);
         return NULL;
     }
+    ngx_memcpy(&value->sockaddr, sa, socklen);
+    value->socklen = socklen;
     value->owner = NGX_INVALID_PID;
-    node->value = value;
 
+    node->value = value;
     node->next = h->buckets[idx];
     h->buckets[idx] = node;
 
@@ -901,9 +903,13 @@ ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run)
 void
 ngx_hc_start_check(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_hc_value_t *value)
 {
-    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "hc: ngx_hc_start_check");
-    ngx_hc_check_finished(ctx, pool, value, 1);
-    //(void) value;
+    u_char      buf[NGX_SOCKADDR_STRLEN];
+    ngx_uint_t  len = ngx_sock_ntop((struct sockaddr *) &value->sockaddr,
+                                     value->socklen, buf, sizeof(buf), 1);
+
+    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "hc: ngx_hc_start_check (%*s)", len, buf);
+
+    //ngx_hc_check_finished(ctx, pool, value, 1);
 }
 
 /* ================================================================== */

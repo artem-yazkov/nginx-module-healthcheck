@@ -29,19 +29,22 @@ typedef struct ngx_hc_shm_ctx_s  ngx_hc_shm_ctx_t;
  * Per-peer health and scheduling state (lives in slab, pointed from hash).
  */
 struct ngx_hc_value_s {
-    ngx_atomic_t        down;
-    ngx_uint_t          rise_count;
-    ngx_uint_t          fall_count;
-    ngx_msec_t          access_time;
+    ngx_atomic_t             down;
+    ngx_uint_t               rise_count;
+    ngx_uint_t               fall_count;
+    ngx_msec_t               access_time;
 
-    ngx_pid_t           owner;
-    ngx_msec_t          owner_time;
+    ngx_pid_t                owner;
+    ngx_msec_t               owner_time;
 
-    ngx_msec_t          next_check;
-    ngx_msec_t          interval;
+    ngx_msec_t               next_check;
+    ngx_msec_t               interval;
 
-    ngx_rbtree_node_t  *timer_node;
-    ngx_uint_t          generation;
+    ngx_rbtree_node_t       *timer_node;
+    ngx_uint_t               generation;
+
+    struct sockaddr_storage  sockaddr;
+    socklen_t                socklen;
 };
 
 /*
@@ -49,10 +52,10 @@ struct ngx_hc_value_s {
  * name/sockaddr must remain valid for the duration of the callback.
  */
 typedef struct {
-    ngx_str_t          *name;
-    struct sockaddr    *sockaddr;
-    socklen_t           socklen;
-    ngx_msec_t          interval;   /* 0 → default */
+    ngx_str_t               *name;
+    struct sockaddr         *sockaddr;
+    socklen_t                socklen;
+    ngx_msec_t               interval;   /* 0 - default */
 } ngx_hc_peer_ref_t;
 
 typedef void (*ngx_hc_peer_cb_pt)(ngx_hc_peer_ref_t *peer, void *data);
