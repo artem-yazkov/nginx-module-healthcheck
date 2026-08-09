@@ -298,7 +298,7 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
 }
 
 /*
- * Find value by upstream name + sockaddr. No lock – caller decides.
+ * Find value by upstream name + sockaddr
  */
 ngx_hc_peer_t *
 ngx_hc_lookup(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,

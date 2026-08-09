@@ -104,7 +104,7 @@ void             ngx_hc_start_check(ngx_hc_shm_ctx_t *ctx,
  * Used when reclaiming peers from a dead worker.
  */
 #ifndef NGX_HC_CHECK_TIMEOUT
-#define NGX_HC_CHECK_TIMEOUT  10000   /* 10s – match your probe timeout */
+#define NGX_HC_CHECK_TIMEOUT  10000
 #endif
 
 #define NGX_HC_OWNER_TIMEOUT  (NGX_HC_CHECK_TIMEOUT + 2000)
