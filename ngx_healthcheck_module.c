@@ -1,8 +1,36 @@
 #include "ngx_healthcheck_conf.h"
 #include "ngx_healthcheck_requests.h"
 
+
+
+/* ==================== HTTP CONTEXT ==================== */
+
 ngx_module_t ngx_http_healthcheck_module;
-ngx_module_t ngx_stream_healthcheck_module;
+
+void ngx_http_healthcheck_add_peer(
+        ngx_conf_t *cf, ngx_http_upstream_srv_conf_t *us, ngx_http_upstream_rr_peer_t *peer)
+{
+    ngx_healthcheck_http_main_t *hmc = ngx_http_conf_get_module_main_conf(cf, ngx_http_healthcheck_module);
+
+    if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
+        ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
+        ngx_slab_pool_t  *pool = (ngx_slab_pool_t *) hmc->shm->shm.addr;
+
+        ngx_hc_peer_ref_t ref = {
+            .name     = &us->host,
+            .sockaddr =  peer->sockaddr,
+            .socklen  =  peer->socklen
+        };
+        ngx_hc_add_peer(ctx, pool, &ref);
+    }
+}
+
+
+ngx_uint_t ngx_http_healthcheck_is_peer_down(
+        ngx_http_upstream_rr_peers_t *peers, ngx_http_upstream_rr_peer_t *peer)
+{
+    return 0;
+}
 
 static void
 ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
@@ -55,7 +83,7 @@ ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
 }
 
 static void
-ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_hc_value_t *value)
+ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_hc_peer_t *value)
 {
     u_char      buf[NGX_SOCKADDR_STRLEN];
     ngx_uint_t  len = ngx_sock_ntop((struct sockaddr *) &value->sockaddr,
@@ -191,7 +219,34 @@ ngx_http_healthcheck_exit_master(ngx_cycle_t *cycle)
     return;
 }
 
-/* ==================== STREAM MODULE CALLBACKS ==================== */
+/* ==================== STREAM CONTEXT ==================== */
+
+ngx_module_t ngx_stream_healthcheck_module;
+
+void ngx_stream_healthcheck_add_peer(
+        ngx_conf_t *cf, ngx_stream_upstream_srv_conf_t *us, ngx_stream_upstream_rr_peer_t *peer)
+{
+    ngx_healthcheck_stream_main_t *hmc = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_healthcheck_module);
+
+    if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
+        ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
+        ngx_slab_pool_t  *pool = (ngx_slab_pool_t *) hmc->shm->shm.addr;
+
+        ngx_hc_peer_ref_t ref = {
+            .name     = &us->host,
+            .sockaddr =  peer->sockaddr,
+            .socklen  =  peer->socklen
+        };
+        ngx_hc_add_peer(ctx, pool, &ref);
+    }
+}
+
+
+ngx_uint_t ngx_stream_healthcheck_is_peer_down(
+        ngx_stream_upstream_rr_peers_t *peers, ngx_stream_upstream_rr_peer_t *peer)
+{
+    return 0;
+}
 
 static void
 ngx_stream_shm_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
@@ -244,6 +299,20 @@ ngx_stream_shm_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
     }
 }
 
+static void
+ngx_stream_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_hc_peer_t *value)
+{
+    u_char      buf[NGX_SOCKADDR_STRLEN];
+    ngx_uint_t  len = ngx_sock_ntop((struct sockaddr *) &value->sockaddr,
+                                     value->socklen, buf, sizeof(buf), 1);
+
+    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "stream on_healthcheck: \"%*s\"", len, buf);
+
+    ngx_hc_check_finished(ctx, pool, value, 1);
+}
+
+/* ==================== STREAM MODULE CALLBACKS ==================== */
+
 static ngx_int_t
 ngx_stream_healthcheck_init_master(ngx_log_t *log)
 {
@@ -271,7 +340,7 @@ ngx_stream_healthcheck_init_process(ngx_cycle_t *cycle)
         .zone           = hmc->shm,
         .on_walk        = ngx_stream_shm_walk,
         .walk_ctx       = hmc,
-        .on_healthcheck = NULL
+        .on_healthcheck = ngx_stream_shm_on_healthcheck
     };
     //ngx_hc_start_timers(cycle, &hmc->shm_run);
 

@@ -1,40 +1,6 @@
 #include "ngx_healthcheck_shm.h"
 
-void ngx_http_healthcheck_add_peer(
-        ngx_conf_t *cf, ngx_http_upstream_srv_conf_t *us, ngx_http_upstream_rr_peer_t *peer)
-{
-    // main_conf = ngx_cycle_get_module_main_conf(ngx_cycle, ngx_http_your_module);
-    // ngx_stream_cycle_get_module_main_conf(cycle, module).
 
-    //u_char s_addr[NGX_SOCKADDR_STRLEN];
-    //size_t s_addr_len = ngx_sock_ntop(peer->sockaddr, peer->socklen, addr, NGX_SOCKADDR_STRLEN, 1);
-
-    //ngx_log_error(NGX_LOG_WARN, cf->log, 0, "add http peer: \"%V\", \"%V\"", &us->host, &peer->name);
-}
-
-
-ngx_uint_t ngx_http_healthcheck_is_peer_down(
-        ngx_http_upstream_rr_peers_t *peers, ngx_http_upstream_rr_peer_t *peer)
-{
-    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0, "is http peer down: \"%V\", \"%V\"", peers->name, &peer->name);
-
-    return (peer->name.data[peer->name.len - 1] - '0') % 2;
-}
-
-void ngx_stream_healthcheck_add_peer(
-        ngx_conf_t *cf, ngx_stream_upstream_srv_conf_t *us, ngx_stream_upstream_rr_peer_t *peer)
-{
-    //ngx_log_error(NGX_LOG_WARN, cf->log, 0, "add stream peer: \"%V\", \"%V\"", &us->host, &peer->name);
-}
-
-
-ngx_uint_t ngx_stream_healthcheck_is_peer_down(
-        ngx_stream_upstream_rr_peers_t *peers, ngx_stream_upstream_rr_peer_t *peer)
-{
-    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0, "is stream peer down: \"%V\", \"%V\"", peers->name, &peer->name);
-
-    return (peer->name.data[peer->name.len - 1] - '0') % 2;
-}
 
 /* ------------------------------------------------------------------ */
 /*  Internal structures                                               */
@@ -47,7 +13,7 @@ struct ngx_hc_hash_node_s {
     ngx_str_t               upstream;
     struct sockaddr_storage sockaddr;
     socklen_t               socklen;
-    ngx_hc_value_t         *value;
+    ngx_hc_peer_t          *peer;
 };
 
 typedef struct {
@@ -58,8 +24,8 @@ typedef struct {
 } ngx_hc_hash_t;
 
 typedef struct {
-    ngx_rbtree_node_t       node;       /* must be first */
-    ngx_hc_value_t         *value;
+    ngx_rbtree_node_t       node;
+    ngx_hc_peer_t          *peer;
 } ngx_hc_timer_node_t;
 
 typedef struct {
@@ -172,7 +138,7 @@ ngx_hc_hash_calc_buckets(size_t shm_size)
 
     header = sizeof(ngx_hc_shm_ctx_t) + sizeof(ngx_hc_hash_t)
            + sizeof(ngx_hc_timer_tree_t);
-    cost = sizeof(ngx_hc_hash_node_t) + sizeof(ngx_hc_value_t) + 32
+    cost = sizeof(ngx_hc_hash_node_t) + sizeof(ngx_hc_peer_t) + 32
          + sizeof(ngx_hc_timer_node_t) + per_elem;
 
     if (permanent + header >= shm_size) {
@@ -249,8 +215,8 @@ static void
 ngx_hc_hash_node_free(ngx_slab_pool_t *pool, ngx_hc_hash_node_t *node,
                       ngx_atomic_t *peer_count)
 {
-    if (node->value) {
-        ngx_slab_free(pool, node->value);
+    if (node->peer) {
+        ngx_slab_free(pool, node->peer);
     }
     if (node->upstream.data) {
         ngx_slab_free(pool, node->upstream.data);
@@ -265,7 +231,7 @@ ngx_hc_hash_node_free(ngx_slab_pool_t *pool, ngx_hc_hash_node_t *node,
 /*
  * Insert peer uniquely. Returns existing or newly allocated value.
  */
-static ngx_hc_value_t *
+static ngx_hc_peer_t *
 ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
                    ngx_str_t *upstream, struct sockaddr *sa, socklen_t socklen,
                    ngx_atomic_t *peer_count)
@@ -273,7 +239,7 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
     uint32_t             idx;
     ngx_hc_hash_node_t  *node, *p;
     ngx_hc_key_t         key, tkey;
-    ngx_hc_value_t      *value;
+    ngx_hc_peer_t      *value;
 
     key.upstream = *upstream;
     key.sockaddr = sa;
@@ -285,7 +251,7 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
         tkey.sockaddr = (struct sockaddr *) &p->sockaddr;
         tkey.socklen = p->socklen;
         if (ngx_hc_key_cmp(&key, &tkey) == 0) {
-            return p->value;
+            return p->peer;
         }
     }
 
@@ -310,7 +276,7 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
     ngx_memcpy(&node->sockaddr, sa, socklen);
     node->socklen = socklen;
 
-    value = ngx_slab_calloc(pool, sizeof(ngx_hc_value_t));
+    value = ngx_slab_calloc(pool, sizeof(ngx_hc_peer_t));
     if (value == NULL) {
         ngx_slab_free(pool, node->upstream.data);
         ngx_slab_free(pool, node);
@@ -320,7 +286,7 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
     value->socklen = socklen;
     value->owner = NGX_INVALID_PID;
 
-    node->value = value;
+    node->peer = value;
     node->next = h->buckets[idx];
     h->buckets[idx] = node;
 
@@ -334,7 +300,7 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
 /*
  * Find value by upstream name + sockaddr. No lock – caller decides.
  */
-ngx_hc_value_t *
+ngx_hc_peer_t *
 ngx_hc_lookup(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,
               struct sockaddr *sa, socklen_t socklen)
 {
@@ -358,7 +324,7 @@ ngx_hc_lookup(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,
         tkey.sockaddr = (struct sockaddr *) &p->sockaddr;
         tkey.socklen = p->socklen;
         if (ngx_hc_key_cmp(&key, &tkey) == 0) {
-            return p->value;
+            return p->peer;
         }
     }
 
@@ -404,7 +370,7 @@ ngx_hc_timer_tree_init(ngx_slab_pool_t *pool)
  */
 static void
 ngx_hc_timer_delete_locked(ngx_hc_timer_tree_t *t, ngx_slab_pool_t *pool,
-                           ngx_hc_value_t *value)
+                           ngx_hc_peer_t *value)
 {
     ngx_hc_timer_node_t  *tn;
 
@@ -423,7 +389,7 @@ ngx_hc_timer_delete_locked(ngx_hc_timer_tree_t *t, ngx_slab_pool_t *pool,
  */
 static ngx_int_t
 ngx_hc_timer_add_locked(ngx_hc_timer_tree_t *t, ngx_slab_pool_t *pool,
-                        ngx_hc_value_t *value)
+                        ngx_hc_peer_t *value)
 {
     ngx_hc_timer_node_t  *tn;
 
@@ -435,7 +401,7 @@ ngx_hc_timer_add_locked(ngx_hc_timer_tree_t *t, ngx_slab_pool_t *pool,
     }
 
     tn->node.key = value->next_check;
-    tn->value = value;
+    tn->peer = value;
     value->timer_node = &tn->node;
     ngx_rbtree_insert(&t->rbtree, &tn->node);
     return NGX_OK;
@@ -444,7 +410,7 @@ ngx_hc_timer_add_locked(ngx_hc_timer_tree_t *t, ngx_slab_pool_t *pool,
 /*
  * Return the earliest due peer (next_check <= now), or NULL.
  */
-static ngx_hc_value_t *
+static ngx_hc_peer_t *
 ngx_hc_timer_get_due_locked(ngx_hc_timer_tree_t *t, ngx_msec_t now)
 {
     ngx_rbtree_node_t   *node, *sentinel;
@@ -465,7 +431,7 @@ ngx_hc_timer_get_due_locked(ngx_hc_timer_tree_t *t, ngx_msec_t now)
         return NULL;
     }
 
-    return tn->value;
+    return tn->peer;
 }
 
 /*
@@ -554,7 +520,7 @@ ngx_hc_dynamic_limit(ngx_uint_t due)
  * OWNER_TIMEOUT must exceed the longest probe so live checks are not stolen.
  */
 static ngx_int_t
-ngx_hc_try_own(ngx_hc_value_t *value, ngx_msec_t now)
+ngx_hc_try_own(ngx_hc_peer_t *value, ngx_msec_t now)
 {
     if (value->owner != NGX_INVALID_PID
         && value->owner != ngx_pid
@@ -583,25 +549,25 @@ typedef struct {
  * schedule it if it is new and not in-flight.
  */
 static void
-ngx_hc_mark_peer_cb(ngx_hc_peer_ref_t *peer, void *data)
+ngx_hc_mark_peer_cb(ngx_hc_peer_ref_t *peer_ref, void *data)
 {
     ngx_hc_mark_ctx_t  *mc = data;
-    ngx_hc_value_t     *value;
+    ngx_hc_peer_t      *value;
     ngx_msec_t          now, interval;
 
-    if (peer->name == NULL || peer->sockaddr == NULL) {
+    if (peer_ref->name == NULL || peer_ref->sockaddr == NULL) {
         return;
     }
 
     value = ngx_hc_hash_insert(mc->ctx->hash, mc->pool,
-                               peer->name, peer->sockaddr, peer->socklen,
+                               peer_ref->name, peer_ref->sockaddr, peer_ref->socklen,
                                &mc->ctx->peer_count);
     if (value == NULL) {
         return;
     }
 
     value->generation = mc->gen;
-    interval = peer->interval ? peer->interval : NGX_HC_DEFAULT_INTERVAL;
+    interval = peer_ref->interval ? peer_ref->interval : NGX_HC_DEFAULT_INTERVAL;
 
     if (value->timer_node == NULL && value->owner == NGX_INVALID_PID) {
         now = ngx_current_msec;
@@ -621,7 +587,7 @@ ngx_hc_reconcile(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 {
     ngx_uint_t            b, gen;
     ngx_hc_hash_node_t  **pp, *node;
-    ngx_hc_value_t       *value;
+    ngx_hc_peer_t       *value;
     ngx_hc_mark_ctx_t     mc;
     ngx_msec_t            now;
 
@@ -650,7 +616,7 @@ ngx_hc_reconcile(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 
         while (*pp) {
             node = *pp;
-            value = node->value;
+            value = node->peer;
 
             if (value == NULL || value->generation != gen) {
                 if (value) {
@@ -692,29 +658,29 @@ ngx_hc_reconcile(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 /*
  * Explicit peer registration (resolve / add_peer hooks).
  */
-ngx_hc_value_t *
+ngx_hc_peer_t *
 ngx_hc_add_peer(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
-                ngx_hc_peer_ref_t *peer)
+                ngx_hc_peer_ref_t *peer_ref)
 {
-    ngx_hc_value_t  *value;
+    ngx_hc_peer_t  *value;
     ngx_msec_t       now, interval;
 
-    if (ctx == NULL || peer == NULL || peer->name == NULL) {
+    if (ctx == NULL || peer_ref == NULL || peer_ref->name == NULL) {
         return NULL;
     }
 
     ngx_shmtx_lock(&ctx->hash->mutex);
     ngx_shmtx_lock(&ctx->timers->mutex);
 
-    value = ngx_hc_hash_insert(ctx->hash, pool, peer->name,
-                               peer->sockaddr, peer->socklen,
+    value = ngx_hc_hash_insert(ctx->hash, pool, peer_ref->name,
+                               peer_ref->sockaddr, peer_ref->socklen,
                                &ctx->peer_count);
 
     if (value && value->timer_node == NULL
         && value->owner == NGX_INVALID_PID)
     {
         now = ngx_current_msec;
-        interval = peer->interval ? peer->interval : NGX_HC_DEFAULT_INTERVAL;
+        interval = peer_ref->interval ? peer_ref->interval : NGX_HC_DEFAULT_INTERVAL;
         value->interval = interval;
         value->next_check = now + (ngx_random() % interval);
         (void) ngx_hc_timer_add_locked(ctx->timers, pool, value);
@@ -740,7 +706,7 @@ ngx_hc_check_timer_handler(ngx_event_t *ev)
     ngx_hc_run_t       *run = ev->data;
     ngx_hc_shm_ctx_t   *ctx;
     ngx_slab_pool_t    *pool;
-    ngx_hc_value_t     *value, *batch[NGX_HC_BATCH_MAX];
+    ngx_hc_peer_t     *value, *batch[NGX_HC_BATCH_MAX];
     ngx_msec_t          now, delay = NGX_HC_CHECK_TICK;
     ngx_uint_t          due, limit, n = 0, i;
 
@@ -841,7 +807,7 @@ rearm:
  */
 void
 ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
-                      ngx_hc_value_t *value, ngx_int_t ok)
+                      ngx_hc_peer_t *value, ngx_int_t ok)
 {
     ngx_msec_t  now = ngx_current_msec;
 

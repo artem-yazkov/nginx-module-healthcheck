@@ -13,13 +13,13 @@
 #include <ngx_regex.h>
 #include <ngx_event_openssl.h>
 
-typedef struct ngx_hc_value_s    ngx_hc_value_t;
-typedef struct ngx_hc_shm_ctx_s  ngx_hc_shm_ctx_t;
+typedef struct ngx_hc_peer_s    ngx_hc_peer_t;
+typedef struct ngx_hc_shm_ctx_s ngx_hc_shm_ctx_t;
 
 /*
  * Per-peer health and scheduling state (lives in slab, pointed from hash).
  */
-struct ngx_hc_value_s {
+struct ngx_hc_peer_s {
     ngx_atomic_t             down;
     ngx_uint_t               rise_count;
     ngx_uint_t               fall_count;
@@ -46,17 +46,17 @@ typedef struct {
     ngx_str_t               *name;
     struct sockaddr         *sockaddr;
     socklen_t                socklen;
-    ngx_msec_t               interval;   /* 0 - default */
+    ngx_msec_t               interval;
 } ngx_hc_peer_ref_t;
 
-typedef void (*ngx_hc_peer_cb_pt)(ngx_hc_peer_ref_t *peer, void *data);
+typedef void (*ngx_hc_peer_cb_pt)(ngx_hc_peer_ref_t *peer_ref, void *data);
 typedef void (*ngx_hc_peer_walk_pt)(void *walk_ctx,
                                     ngx_hc_peer_cb_pt cb,
                                     void *cb_data);
 
 typedef void (*ngx_hc_start_check_pt)(ngx_hc_shm_ctx_t *ctx,
-                                      ngx_slab_pool_t *pool,
-                                      ngx_hc_value_t *value);
+                                      ngx_slab_pool_t  *pool,
+                                      ngx_hc_peer_t    *peer);
 
 /*
  * Process-local runtime: one instance per module (http / stream).
@@ -78,26 +78,26 @@ ngx_int_t        ngx_hc_init_zone(ngx_shm_zone_t *zone, void *data);
 void             ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run);
 
 /* Insert or refresh a peer (e.g. after resolve). */
-ngx_hc_value_t  *ngx_hc_add_peer(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
-                                 ngx_hc_peer_ref_t *peer);
+ngx_hc_peer_t  *ngx_hc_add_peer(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
+                                 ngx_hc_peer_ref_t *peer_ref);
 
 /* Lookup peer state by upstream name + sockaddr. */
-ngx_hc_value_t  *ngx_hc_lookup(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,
+ngx_hc_peer_t  *ngx_hc_lookup(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,
                                struct sockaddr *sa, socklen_t socklen);
 
 /* Called when an async probe finishes (ok != 0 means success). */
 void             ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx,
-                                       ngx_slab_pool_t *pool,
-                                       ngx_hc_value_t *value,
-                                       ngx_int_t ok);
+                                       ngx_slab_pool_t  *pool,
+                                       ngx_hc_peer_t    *peer,
+                                       ngx_int_t         ok);
 
 /*
  * Start async network probe. Implemented by the module / probe layer;
  * must not hold any hc mutex.
  */
 void             ngx_hc_start_check(ngx_hc_shm_ctx_t *ctx,
-                                    ngx_slab_pool_t *pool,
-                                    ngx_hc_value_t *value);
+                                    ngx_slab_pool_t  *pool,
+                                    ngx_hc_peer_t    *peer);
 
 /*
  * Must be >= longest probe duration (connect+I/O+timeout).
