@@ -818,7 +818,7 @@ ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 void
 ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run)
 {
-    ngx_msec_t  delay;
+    //ngx_msec_t  delay;
 
     if (run == NULL || run->zone == NULL) {
         return;
@@ -835,8 +835,8 @@ ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run)
     run->reconcile_ev.data = run;
     run->reconcile_ev.log = cycle->log;
 
-    delay = NGX_HC_RECONCILE_INTERVAL + (ngx_pid * 17 + ngx_random()) % 1000;
-    ngx_add_timer(&run->reconcile_ev, delay);
+    //delay = NGX_HC_RECONCILE_INTERVAL + (ngx_pid * 17 + ngx_random()) % 1000;
+    ngx_hc_reconcile_timer_handler(&run->reconcile_ev);
 }
 
 /* ================================================================== */

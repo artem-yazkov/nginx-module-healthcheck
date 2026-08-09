@@ -612,7 +612,7 @@ _hc_http_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     ngx_healthcheck_http_match_t *match = ngx_array_push(&mcf->matches);
-    ngx_conf_t сf_save = *cf;
+    ngx_conf_t cf_save = *cf;
     char *rv;
 
     if (!match) {
@@ -634,7 +634,7 @@ _hc_http_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     cf->handler = _hc_http_block_match;
     cf->handler_conf = match;
     rv = ngx_conf_parse(cf, NULL);
-    *cf = сf_save;
+    *cf = cf_save;
 
     return rv;
 }
@@ -1038,7 +1038,7 @@ _hc_stream_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     ngx_healthcheck_stream_match_t *match = ngx_array_push(&mcf->matches);
-    ngx_conf_t сf_save = *cf;
+    ngx_conf_t cf_save = *cf;
     char *rv;
 
     if (!match) {
@@ -1053,7 +1053,7 @@ _hc_stream_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     cf->handler = _hc_stream_block_match;
     cf->handler_conf = match;
     rv = ngx_conf_parse(cf, NULL);
-    *cf = сf_save;
+    *cf = cf_save;
 
     return rv;
 }
