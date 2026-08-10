@@ -61,7 +61,8 @@ ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
 static void
 ngx_http_reqmng_on_complete(ngx_healthcheck_reqmng_info_t *info)
 {
-
+    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0, "ngx_http_reqmng_on_complete");
+    ngx_hc_check_finished(info->u_data_ctx, info->u_data_pool, info->u_data, info->result == NGX_OK);
 }
 
 static void
@@ -82,12 +83,14 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_hc
         .module_type = NGX_HTTP_MODULE,
         .cycle       = (ngx_cycle_t *) ngx_cycle,
         .ssl         = &hmc->ssl,
-        .hc_http     = (ngx_healthcheck_http_hc_t *)(healthchecks->elts),
+        .hc_http     = ((ngx_healthcheck_http_hc_t **)healthchecks->elts)[0],
         .hc_stream   = NULL,
         .sockaddr    = (struct sockaddr *) &value->sockaddr,
         .socklen     = value->socklen,
         .on_complete = ngx_http_reqmng_on_complete,
-        .u_data      = value
+        .u_data_ctx  = ctx,
+        .u_data_pool = pool,
+        .u_data      = value,
     };
 
     ngx_healthcheck_reqmng_t *reqmng;

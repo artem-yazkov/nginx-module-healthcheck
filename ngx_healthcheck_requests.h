@@ -15,6 +15,9 @@ typedef struct ngx_healthcheck_reqmng_info_s {
 
     ngx_healthcheck_reqmng_t *reqmng;
     ngx_int_t                 result;
+
+    void                     *u_data_ctx;
+    void                     *u_data_pool;
     void                     *u_data;
 } ngx_healthcheck_reqmng_info_t;
 
@@ -32,6 +35,8 @@ typedef struct ngx_healthcheck_reqmng_request_s {
     //ngx_str_t                            *conn_name;
 
     ngx_healthcheck_reqmng_on_complete_f  on_complete;
+    void                                 *u_data_ctx;
+    void                                 *u_data_pool;
     void                                 *u_data;
 } ngx_healthcheck_reqmng_request_t;
 

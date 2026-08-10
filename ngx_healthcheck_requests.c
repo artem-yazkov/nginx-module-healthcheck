@@ -35,6 +35,8 @@ struct ngx_healthcheck_reqmng_s {
     req_complete_fn                       on_complete;
 
     ngx_healthcheck_reqmng_on_complete_f  u_on_complete;
+    void                                 *u_data_ctx;
+    void                                 *u_data_pool;
     void                                 *u_data;
 };
 
@@ -449,7 +451,9 @@ _reqmng_on_complete(reqmng_ctx_t *ctx)
             .conn_name   = &ctx->conn_name,
             .reqmng      =  ctx,
             .result      =  ctx->result,
-            .u_data      =  ctx->u_data
+            .u_data_ctx  = ctx->u_data_ctx,
+            .u_data_pool = ctx->u_data_pool,
+            .u_data      = ctx->u_data,
         };
         ctx->u_on_complete(&info);
     }
@@ -634,7 +638,10 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
         .tmout_write   = 200,
         .tmout_read    = 200,
         .u_on_complete = request->on_complete,
-        .u_data        = request->u_data
+
+        .u_data_ctx    = request->u_data_ctx,
+        .u_data_pool   = request->u_data_pool,
+        .u_data        = request->u_data,
     };
 
     if (((*reqmng)->pool = ngx_create_pool(REQ_DATA_INIT_SIZE * 2, (*reqmng)->log)) == NULL) {
@@ -735,10 +742,6 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
     }
     (*reqmng)->regex_h1_header = rc.regex;
 
-    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "ngx_healthcheck_reqmng_sent: before start");
-
-
-    return NGX_ERROR;
     _req_start((*reqmng));
 
     return NGX_OK;
