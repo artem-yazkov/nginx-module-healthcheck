@@ -228,14 +228,21 @@ _hc_http_add_peer(
         };
         ngx_hc_add_peer(ctx, pool, &ref);
     }
-    ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "_hc_http_add_peer");
 }
 
 static ngx_uint_t
 _hc_http_is_peer_down(
         ngx_http_upstream_rr_peers_t *peers, ngx_http_upstream_rr_peer_t *peer)
 {
-    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "_hc_http_is_peer_down");
+    ngx_healthcheck_http_main_t *hmc = ngx_http_cycle_get_module_main_conf(ngx_cycle, ngx_http_healthcheck_module);
+
+    if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
+        ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
+        ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name, (struct sockaddr *)&peer->sockaddr, peer->socklen);
+        if (hc_peer && hc_peer->down) {
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -796,7 +803,16 @@ static ngx_uint_t
 _hc_stream_is_peer_down(
         ngx_stream_upstream_rr_peers_t *peers, ngx_stream_upstream_rr_peer_t *peer)
 {
-    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "_hc_stream_is_peer_down");
+    ngx_healthcheck_stream_main_t *hmc =
+            ngx_stream_cycle_get_module_main_conf(ngx_cycle, ngx_stream_healthcheck_module);
+
+    if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
+        ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
+        ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name, (struct sockaddr *) &peer->sockaddr, peer->socklen);
+        if (hc_peer && hc_peer->down) {
+            return 1;
+        }
+    }
     return 0;
 }
 
