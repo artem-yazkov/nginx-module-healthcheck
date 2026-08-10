@@ -90,6 +90,36 @@ ngx_healthcheck_uphc_insert(ngx_pool_t *pool, ngx_rbtree_t *tree, void *upstream
     return hcp;
 }
 
+static ngx_array_t *
+ngx_healthcheck_uphc_lookup(ngx_rbtree_t *tree, void *upstream)
+{
+    ngx_rbtree_node_t                  *node, *sentinel;
+    ngx_rbtree_key_t                    key;
+    ngx_healthcheck_upstream_rbnode_t  *item;
+
+    if (!tree || !upstream ) {
+        return NULL;
+    }
+    key = (ngx_rbtree_key_t) (uintptr_t) upstream;
+    node = tree->root;
+    sentinel = tree->sentinel;
+
+    while (node != sentinel) {
+        if (key < node->key) {
+            node = node->left;
+            continue;
+        }
+        if (key > node->key) {
+            node = node->right;
+            continue;
+        }
+        item = (ngx_healthcheck_upstream_rbnode_t *) node;
+        return &item->hcs;
+    }
+    return NULL;
+}
+
+
 /* =================================================================== */
 /* ==================== HTTP MODULE CONFIGURATION ==================== */
 /* =================================================================== */
@@ -184,6 +214,9 @@ _hc_http_add_peer(
 {
     ngx_healthcheck_http_main_t *hmc = ngx_http_conf_get_module_main_conf(cf, ngx_http_healthcheck_module);
 
+    if (!ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, us)) {
+        return;
+    }
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
         ngx_slab_pool_t  *pool = (ngx_slab_pool_t *) hmc->shm->shm.addr;
@@ -742,6 +775,9 @@ _hc_stream_add_peer(
 {
     ngx_healthcheck_stream_main_t *hmc = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_healthcheck_module);
 
+    if (!ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, us)) {
+        return;
+    }
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
         ngx_slab_pool_t  *pool = (ngx_slab_pool_t *) hmc->shm->shm.addr;

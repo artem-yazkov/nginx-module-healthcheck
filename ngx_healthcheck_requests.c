@@ -745,5 +745,3 @@ ngx_healthcheck_reqmng_destroy(ngx_healthcheck_reqmng_t *reqmng)
     }
     return NGX_OK;
 }
-
-
