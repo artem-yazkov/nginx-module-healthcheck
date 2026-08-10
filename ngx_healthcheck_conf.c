@@ -90,7 +90,7 @@ ngx_healthcheck_uphc_insert(ngx_pool_t *pool, ngx_rbtree_t *tree, void *upstream
     return hcp;
 }
 
-static ngx_array_t *
+ngx_array_t *
 ngx_healthcheck_uphc_lookup(ngx_rbtree_t *tree, void *upstream)
 {
     ngx_rbtree_node_t                  *node, *sentinel;
@@ -123,7 +123,6 @@ ngx_healthcheck_uphc_lookup(ngx_rbtree_t *tree, void *upstream)
 /* =================================================================== */
 /* ==================== HTTP MODULE CONFIGURATION ==================== */
 /* =================================================================== */
-
 
 extern ngx_module_t ngx_http_healthcheck_module;
 extern ngx_module_t ngx_http_proxy_module;
@@ -224,13 +223,13 @@ _hc_http_add_peer(
         ngx_hc_peer_ref_t ref = {
             .name     = &us->host,
             .sockaddr =  peer->sockaddr,
-            .socklen  =  peer->socklen
+            .socklen  =  peer->socklen,
+            .upstream = us
         };
         ngx_hc_add_peer(ctx, pool, &ref);
     }
     ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "_hc_http_add_peer");
 }
-
 
 static ngx_uint_t
 _hc_http_is_peer_down(
@@ -785,7 +784,8 @@ _hc_stream_add_peer(
         ngx_hc_peer_ref_t ref = {
             .name     = &us->host,
             .sockaddr =  peer->sockaddr,
-            .socklen  =  peer->socklen
+            .socklen  =  peer->socklen,
+            .upstream = us
         };
         ngx_hc_add_peer(ctx, pool, &ref);
     }

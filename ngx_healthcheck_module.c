@@ -35,6 +35,7 @@ ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
         }
 #endif
         ref.name = &usc->host;
+        ref.upstream = usc;
 
         for (peer = peers->peer; peer; peer = peer->next) {
             ref.sockaddr = peer->sockaddr;
@@ -64,7 +65,12 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_hc
     ngx_uint_t  len = ngx_sock_ntop((struct sockaddr *) &value->sockaddr,
                                      value->socklen, buf, sizeof(buf), 1);
 
-    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "http on_healthcheck: \"%*s\"", len, buf);
+    ngx_healthcheck_http_main_t  *hmc = ngx_http_cycle_get_module_main_conf(ngx_cycle, ngx_http_healthcheck_module);
+    ngx_http_upstream_srv_conf_t *usc = value->upstream;
+    ngx_array_t *healthchecks         = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, usc);
+
+    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "http on_healthcheck: \"%*s\", upstream: \"%V\" (%ui)",
+            len, buf, &usc->host, healthchecks->nelts);
 
     ngx_hc_check_finished(ctx, pool, value, 1);
 }
@@ -137,9 +143,8 @@ ngx_http_healthcheck_exit_master(ngx_cycle_t *cycle)
 ngx_module_t ngx_stream_healthcheck_module;
 
 static void
-ngx_stream_shm_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
+ngx_stream_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
 {
-    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "ngx_stream_shm_walk");
     ngx_hc_peer_ref_t ref = {0};
     ref.interval = 5000;
     ngx_healthcheck_stream_main_t *hmc = walk_ctx;
@@ -165,6 +170,7 @@ ngx_stream_shm_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
         }
 #endif
         ref.name = &usc->host;
+        ref.upstream = usc;
 
         for (peer = peers->peer; peer; peer = peer->next) {
             ref.sockaddr = peer->sockaddr;
@@ -194,7 +200,13 @@ ngx_stream_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_
     ngx_uint_t  len = ngx_sock_ntop((struct sockaddr *) &value->sockaddr,
                                      value->socklen, buf, sizeof(buf), 1);
 
-    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "stream on_healthcheck: \"%*s\"", len, buf);
+    ngx_healthcheck_stream_main_t  *hmc =
+            ngx_stream_cycle_get_module_main_conf(ngx_cycle, ngx_stream_healthcheck_module);
+    ngx_stream_upstream_srv_conf_t *usc = value->upstream;
+    ngx_array_t *healthchecks           = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, usc);
+
+    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "stream on_healthcheck: \"%*s\", upstream: \"%V\" (%ui)",
+            len, buf, &usc->host, healthchecks->nelts);
 
     ngx_hc_check_finished(ctx, pool, value, 1);
 }
@@ -226,7 +238,7 @@ ngx_stream_healthcheck_init_process(ngx_cycle_t *cycle)
 
     hmc->shm_run = (ngx_hc_run_t) {
         .zone           = hmc->shm,
-        .on_walk        = ngx_stream_shm_walk,
+        .on_walk        = ngx_stream_shm_on_walk,
         .walk_ctx       = hmc,
         .on_healthcheck = ngx_stream_shm_on_healthcheck
     };
@@ -250,6 +262,9 @@ ngx_stream_healthcheck_exit_thread(ngx_cycle_t *cycle)
 static void
 ngx_stream_healthcheck_exit_process(ngx_cycle_t *cycle)
 {
+    ngx_healthcheck_stream_main_t *mc = ngx_stream_cycle_get_module_main_conf(cycle, ngx_stream_healthcheck_module);
+    ngx_ssl_cleanup_ctx(&mc->ssl);
+
     return;
 }
 

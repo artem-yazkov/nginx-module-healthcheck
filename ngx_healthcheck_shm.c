@@ -1,7 +1,6 @@
 #include "ngx_healthcheck_shm.h"
 
 
-
 /* ------------------------------------------------------------------ */
 /*  Internal structures                                               */
 /* ------------------------------------------------------------------ */
@@ -547,6 +546,7 @@ ngx_hc_mark_peer_cb(ngx_hc_peer_ref_t *peer_ref, void *data)
     }
 
     value->generation = mc->gen;
+    value->upstream   = peer_ref->upstream;
     interval = peer_ref->interval ? peer_ref->interval : NGX_HC_DEFAULT_INTERVAL;
 
     if (value->timer_node == NULL && value->owner == NGX_INVALID_PID) {

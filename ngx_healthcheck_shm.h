@@ -30,15 +30,17 @@ typedef struct ngx_hc_peer_s {
 
     struct sockaddr_storage  sockaddr;
     socklen_t                socklen;
+    void                    *upstream;
 } ngx_hc_peer_t;
 
 /* one peer description passed from HTTP/stream modules into the core *
  * name/sockaddr must remain valid for the duration of the callback   */
 typedef struct {
-    ngx_str_t               *name;
-    struct sockaddr         *sockaddr;
-    socklen_t                socklen;
-    ngx_msec_t               interval;
+    ngx_str_t            *name;
+    struct sockaddr      *sockaddr;
+    socklen_t             socklen;
+    void                 *upstream;
+    ngx_msec_t            interval;
 } ngx_hc_peer_ref_t;
 
 typedef void (*ngx_hc_peer_cb_pt)(ngx_hc_peer_ref_t *peer_ref, void *data);
