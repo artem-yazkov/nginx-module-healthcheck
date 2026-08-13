@@ -8,6 +8,9 @@ typedef size_t (*reqmng_generator_fn)(reqmng_ctx_t *ctx, u_char *data, size_t si
 
 struct ngx_healthcheck_reqmng_s {
     ngx_uint_t                            module_type;
+    ngx_healthcheck_http_hc_t            *hc_http;
+    ngx_healthcheck_stream_hc_t          *hc_stream;
+
     ngx_log_t                            *log;
     ngx_ssl_t                            *ssl;
     ngx_pool_t                           *pool;
@@ -27,9 +30,6 @@ struct ngx_healthcheck_reqmng_s {
     ngx_msec_t                            tmout_conn;
     ngx_msec_t                            tmout_write;
     ngx_msec_t                            tmout_read;
-
-    ngx_regex_t                          *regex_h1_status;
-    ngx_regex_t                          *regex_h1_header;
 
     ngx_int_t                             result;
     req_complete_fn                       on_complete;
@@ -506,7 +506,7 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
 
             if ((iline == 0) && line.len) {
                 int caps[12];
-                ngx_int_t rc = ngx_regex_exec(ctx->regex_h1_status, &line, caps, 12);
+                ngx_int_t rc = ngx_regex_exec(ctx->hc_http->regex_h1_status, &line, caps, 12);
 
                 if (rc == 4) {
                     ngx_str_t version = { .data = line.data + caps[2], .len = (size_t)(caps[3] - caps[2]) };
@@ -521,7 +521,7 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
                 }
             } else if (line.len) {
                 int caps[9];
-                ngx_int_t rc = ngx_regex_exec(ctx->regex_h1_header, &line, caps, 9);
+                ngx_int_t rc = ngx_regex_exec(ctx->hc_http->regex_h1_header, &line, caps, 9);
 
                 if (rc == 3) {
                     ngx_str_t name  = { .data = line.data + caps[2], .len = (size_t)(caps[3] - caps[2]) };
@@ -647,6 +647,7 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
     if (((*reqmng)->pool = ngx_create_pool(REQ_DATA_INIT_SIZE * 2, (*reqmng)->log)) == NULL) {
         ngx_log_error(NGX_LOG_ERR, (*reqmng)->log, 0,
                       "ngx_healthcheck_reqmng_sent: can't create connection memory pool");
+        _req_finalize((*reqmng), NGX_ERROR);
         return NGX_ERROR;
     }
     ngx_memcpy(&(*reqmng)->sockaddr, request->sockaddr, request->socklen);
@@ -664,9 +665,11 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
 
     if ((*reqmng)->module_type == NGX_HTTP_MODULE) {
         (*reqmng)->proto_type = request->hc_http->type;
+        (*reqmng)->hc_http    = request->hc_http;
 
     } else if ((*reqmng)->module_type == NGX_STREAM_MODULE) {
         (*reqmng)->proto_type = request->hc_stream->type;
+        (*reqmng)->hc_stream  = request->hc_stream;
 
     } else {
         _req_finalize((*reqmng), NGX_ERROR);
@@ -675,12 +678,18 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
 
     switch ((*reqmng)->proto_type) {
         case NGX_HEALTHCHECK_PROTO_UDP:
+            if (!((*reqmng)->module_type == NGX_STREAM_MODULE && (*reqmng)->hc_stream)) {
+                _req_finalize((*reqmng), NGX_ERROR);
+            }
             (*reqmng)->ssl = NULL;
             (*reqmng)->req_generator = _reqmng_udp_generate;
             (*reqmng)->on_complete   = _reqmng_udp_on_complete;
             break;
         case NGX_HEALTHCHECK_PROTO_TCP:
         case NGX_HEALTHCHECK_PROTO_TLS:
+            if (!((*reqmng)->module_type == NGX_STREAM_MODULE && (*reqmng)->hc_stream)) {
+                _req_finalize((*reqmng), NGX_ERROR);
+            }
             (*reqmng)->ssl = (*reqmng)->proto_type == NGX_HEALTHCHECK_PROTO_TCP ? NULL : (*reqmng)->ssl;
             (*reqmng)->proto_type = NGX_HEALTHCHECK_PROTO_TCP;
             (*reqmng)->req_generator = _reqmng_tcp_generate;
@@ -688,6 +697,9 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
             break;
         case NGX_HEALTHCHECK_PROTO_HTTP:
         case NGX_HEALTHCHECK_PROTO_HTTPS:
+            if (!((*reqmng)->module_type == NGX_HTTP_MODULE && (*reqmng)->hc_http)) {
+                _req_finalize((*reqmng), NGX_ERROR);
+            }
             (*reqmng)->ssl = (*reqmng)->proto_type == NGX_HEALTHCHECK_PROTO_HTTP ? NULL : (*reqmng)->ssl;
             (*reqmng)->proto_type = NGX_HEALTHCHECK_PROTO_HTTP;
             (*reqmng)->req_generator = _reqmng_http_generate;
@@ -695,6 +707,9 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
             break;
         case NGX_HEALTHCHECK_PROTO_GRPC:
         case NGX_HEALTHCHECK_PROTO_GRPCS:
+            if (!((*reqmng)->module_type == NGX_HTTP_MODULE && (*reqmng)->hc_http)) {
+                _req_finalize((*reqmng), NGX_ERROR);
+            }
             (*reqmng)->ssl = (*reqmng)->proto_type == NGX_HEALTHCHECK_PROTO_GRPC ? NULL : (*reqmng)->ssl;
             (*reqmng)->proto_type = NGX_HEALTHCHECK_PROTO_GRPC;
             (*reqmng)->req_generator = _reqmng_grpc_generate;
@@ -703,6 +718,7 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
         default:
             ngx_log_error(NGX_LOG_ERR, (*reqmng)->log, 0,
                           "ngx_healthcheck_reqmng_sent: unexpected protocol type");
+            _req_finalize((*reqmng), NGX_ERROR);
             return NGX_ERROR;
     }
 
@@ -720,27 +736,6 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_r
     }
     (*reqmng)->send_data->last = (*reqmng)->send_data->pos +
                                  (*reqmng)->req_generator((*reqmng), (*reqmng)->send_data->pos, send_size);
-
-
-    ngx_regex_compile_t rc = (ngx_regex_compile_t) {
-        .pool = (*reqmng)->pool,
-        .options = NGX_REGEX_CASELESS,
-    };
-    rc.pattern = (ngx_str_t) ngx_string("^HTTP/([0-9.]+) ([0-9]{3}) (.*)$");
-    if (ngx_regex_compile(&rc) != NGX_OK) {
-        ngx_log_error(NGX_LOG_ERR, (*reqmng)->log, 0,
-                      "ngx_healthcheck_reqmng_sent: can't compile regex pattern: \"%V\"", &rc.err);
-        return NGX_ERROR;
-    }
-    (*reqmng)->regex_h1_status = rc.regex;
-
-    rc.pattern = (ngx_str_t) ngx_string("^([^:]+):[ ]*(.*)$");
-    if (ngx_regex_compile(&rc) != NGX_OK) {
-        ngx_log_error(NGX_LOG_ERR, (*reqmng)->log, 0,
-                      "ngx_healthcheck_reqmng_sent: can't compile regex pattern: \"%V\"", &rc.err);
-        return NGX_ERROR;
-    }
-    (*reqmng)->regex_h1_header = rc.regex;
 
     _req_start((*reqmng));
 

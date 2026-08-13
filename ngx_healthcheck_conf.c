@@ -256,6 +256,26 @@ _hc_http_postconfiguration(ngx_conf_t *cf)
 {
     ngx_healthcheck_http_main_t   *hmc = ngx_http_conf_get_module_main_conf(cf, ngx_http_healthcheck_module);
 
+    ngx_regex_compile_t rc = (ngx_regex_compile_t) {
+        .pool = cf->pool,
+        .options = NGX_REGEX_CASELESS,
+    };
+    rc.pattern = (ngx_str_t) ngx_string("^HTTP/([0-9.]+) ([0-9]{3}) (.*)$");
+    if (ngx_regex_compile(&rc) != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, cf->log, 0,
+                      "postconfiguration:: can't compile regex pattern: \"%V\"", &rc.err);
+        return NGX_ERROR;
+    }
+    hmc->regex_h1_status = rc.regex;
+
+    rc.pattern = (ngx_str_t) ngx_string("^([^:]+):[ ]*(.*)$");
+    if (ngx_regex_compile(&rc) != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, cf->log, 0,
+                      "postconfiguration:: can't compile regex pattern: \"%V\"", &rc.err);
+        return NGX_ERROR;
+    }
+    hmc->regex_h1_header = rc.regex;
+
     for (ngx_uint_t ihc = 0; ihc < hmc->healthchecks.nelts; ihc ++) {
         ngx_healthcheck_http_hc_t *hc = &(((ngx_healthcheck_http_hc_t *)hmc->healthchecks.elts)[ihc]);
         ngx_http_upstream_conf_t  *uc =
@@ -289,13 +309,14 @@ _hc_http_postconfiguration(ngx_conf_t *cf)
             ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "postconfiguration:: error with creation an internal index");
             return NGX_ERROR;
         }
+        hc->regex_h1_header = hmc->regex_h1_header;
+        hc->regex_h1_status = hmc->regex_h1_status;
     }
 
     //_hc_http_dbg_main(cf->log, hmc);
 
     ngx_http_healthcheck_add_peer     = _hc_http_add_peer;
     ngx_http_healthcheck_is_peer_down = _hc_http_is_peer_down;
-
 
     ngx_shm_zone_t *shm = ngx_shared_memory_add(
             cf,
@@ -510,11 +531,12 @@ _hc_http_directive_match_header(ngx_conf_t *cf, ngx_healthcheck_http_match_t *co
     ngx_str_t *params = cf->args->elts;
     ngx_uint_t nelts = cf->args->nelts;
 
-    ngx_str_t *hname = ngx_array_push(&conf->head_names);
-    ngx_str_t *hval  = ngx_array_push(&conf->head_vals);
-    ngx_int_t *hcmp  = ngx_array_push(&conf->head_cmp);
-    ngx_int_t  rname = NGX_OK;
-    ngx_int_t  rval  = NGX_OK;
+    ngx_str_t    *hname = ngx_array_push(&conf->head_names);
+    ngx_str_t    *hval  = ngx_array_push(&conf->head_vals);
+    ngx_regex_t **hvre  = ngx_array_push(&conf->head_vals_re);
+    ngx_int_t    *hcmp  = ngx_array_push(&conf->head_cmp);
+    ngx_int_t     rname = NGX_OK;
+    ngx_int_t     rval  = NGX_OK;
 
     if (!hname || !hval || !hcmp) {
         return "memory allocation error while \"header\" directive processing";
@@ -555,6 +577,21 @@ _hc_http_directive_match_header(ngx_conf_t *cf, ngx_healthcheck_http_match_t *co
         *hcmp = NGX_HEALTHCHECK_CMP_NL;
         return (rname == NGX_OK && rval == NGX_OK) ? NGX_CONF_OK : errmem;
     }
+
+    if ((*hcmp == NGX_HEALTHCHECK_CMP_LK) || (*hcmp == NGX_HEALTHCHECK_CMP_NL)) {
+        ngx_regex_compile_t rc = (ngx_regex_compile_t) {
+            .pool = cf->pool,
+            .options = NGX_REGEX_CASELESS,
+            .pattern = (ngx_str_t) { .len = hval->len, .data = hval->data }
+        };
+        if (ngx_regex_compile(&rc) != NGX_OK) {
+            return "can't interpret \"expect\" as regex pattern";
+        }
+        *hvre = rc.regex;
+    } else {
+        *hvre = NULL;
+    }
+
     return "unexpected arguments for \"header\" directive";
 }
 
@@ -563,11 +600,12 @@ _hc_http_directive_match_body(ngx_conf_t *cf, ngx_healthcheck_http_match_t *conf
 {
     char      *errmem = "memory allocation error while \"body\" directive processing";
     ngx_str_t *params = cf->args->elts;
-    ngx_uint_t nelts = cf->args->nelts;
+    ngx_uint_t  nelts = cf->args->nelts;
 
-    ngx_str_t *bval = ngx_array_push(&conf->body_vals);
-    ngx_int_t *bcmp = ngx_array_push(&conf->body_cmp);
-    ngx_int_t  rval = NGX_OK;
+    ngx_str_t    *bval = ngx_array_push(&conf->body_vals);
+    ngx_regex_t **bvre = ngx_array_push(&conf->body_vals_re);
+    ngx_int_t    *bcmp = ngx_array_push(&conf->body_cmp);
+    ngx_int_t     rval = NGX_OK;
 
     if (!bval || !bcmp) {
         return "memory allocation error while \"body\" directive processing";
@@ -592,26 +630,22 @@ _hc_http_directive_match_body(ngx_conf_t *cf, ngx_healthcheck_http_match_t *conf
         *bcmp = NGX_HEALTHCHECK_CMP_NL;
         return (rval == NGX_OK) ? NGX_CONF_OK : errmem;
     }
-    return "unexpected arguments for \"body\" directive";
-}
 
-static char *
-_hc_http_directive_match_require(ngx_conf_t *cf, ngx_healthcheck_http_match_t *conf)
-{
-    char       *errmem = "memory allocation error while \"require\" directive processing";
-    ngx_str_t  *params = cf->args->elts;
-    ngx_uint_t  nelts  = cf->args->nelts;
-
-    if (nelts <= 1) {
-        return "unexpected arguments for \"require\" directive";
-    }
-    for (ngx_uint_t iarg = 1; iarg < cf->args->nelts; iarg++) {
-        ngx_str_t *vname = ngx_array_push(&conf->variables);
-        if (ngx_strdup_ntchar(cf->pool, vname, (char *)params[iarg].data) != NGX_OK) {
-            return errmem;
+    if ((*bcmp == NGX_HEALTHCHECK_CMP_LK) || (*bcmp == NGX_HEALTHCHECK_CMP_NL)) {
+        ngx_regex_compile_t rc = (ngx_regex_compile_t) {
+            .pool = cf->pool,
+            .options = NGX_REGEX_CASELESS,
+            .pattern = (ngx_str_t) { .len = bval->len, .data = bval->data }
+        };
+        if (ngx_regex_compile(&rc) != NGX_OK) {
+            return "can't interpret \"expect\" as regex pattern";
         }
+        *bvre = rc.regex;
+    } else {
+        *bvre = NULL;
     }
-    return NGX_CONF_OK;
+
+    return "unexpected arguments for \"body\" directive";
 }
 
 static char *
@@ -626,7 +660,6 @@ _hc_http_block_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         { .name = "status",  .handler = _hc_http_directive_match_status  },
         { .name = "header",  .handler = _hc_http_directive_match_header  },
         { .name = "body",    .handler = _hc_http_directive_match_body    },
-        { .name = "require", .handler = _hc_http_directive_match_require },
         { 0 },
     };
     for (ngx_uint_t idir = 0; directives[idir].name; idir++) {
@@ -660,15 +693,16 @@ _hc_http_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_memzero(match, sizeof(ngx_healthcheck_http_match_t));
     ngx_strdup_ntchar(cf->pool, &match->name, (char *)(((ngx_str_t *)cf->args->elts)[1]).data);
 
-    ngx_array_init(&match->stat_codes_min, cf->pool, 32, sizeof(ngx_uint_t));
-    ngx_array_init(&match->stat_codes_max, cf->pool, 32, sizeof(ngx_uint_t));
-    ngx_array_init(&match->stat_codes_not, cf->pool, 32, sizeof(ngx_uint_t));
-    ngx_array_init(&match->head_names,     cf->pool, 32, sizeof(ngx_str_t));
-    ngx_array_init(&match->head_vals,      cf->pool, 32, sizeof(ngx_str_t));
-    ngx_array_init(&match->head_cmp,       cf->pool, 32, sizeof(ngx_uint_t));
-    ngx_array_init(&match->body_vals,      cf->pool, 32, sizeof(ngx_str_t));
-    ngx_array_init(&match->body_cmp,       cf->pool, 32, sizeof(ngx_uint_t));
-    ngx_array_init(&match->variables,      cf->pool, 32, sizeof(ngx_str_t));
+    ngx_array_init(&match->stat_codes_min, cf->pool, 16, sizeof(ngx_uint_t));
+    ngx_array_init(&match->stat_codes_max, cf->pool, 16, sizeof(ngx_uint_t));
+    ngx_array_init(&match->stat_codes_not, cf->pool, 16, sizeof(ngx_uint_t));
+    ngx_array_init(&match->head_names,     cf->pool, 16, sizeof(ngx_str_t));
+    ngx_array_init(&match->head_vals,      cf->pool, 16, sizeof(ngx_str_t));
+    ngx_array_init(&match->head_vals_re,   cf->pool, 16, sizeof(ngx_regex_t *));
+    ngx_array_init(&match->head_cmp,       cf->pool, 16, sizeof(ngx_uint_t));
+    ngx_array_init(&match->body_vals,      cf->pool, 16, sizeof(ngx_str_t));
+    ngx_array_init(&match->body_vals_re,   cf->pool, 16, sizeof(ngx_regex_t *));
+    ngx_array_init(&match->body_cmp,       cf->pool, 16, sizeof(ngx_uint_t));
 
     cf->handler = _hc_http_block_match;
     cf->handler_conf = match;
@@ -1037,21 +1071,11 @@ _hc_stream_block_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return (rval == NGX_OK) ? NGX_CONF_OK : errmsg_send;
     }
 
-    if ((nelts == 2) && !ngx_strcmp_ntchar(&params[0], "expect")) {
-        ngx_str_t  *val = ngx_array_push(&match->expect);
-        ngx_uint_t *cmp = ngx_array_push(&match->expect_cmp);
-        if (!val || !cmp) {
-            return  errmsg_expect;
-        }
-        *cmp = NGX_HEALTHCHECK_CMP_PE;
-        ngx_int_t rval = ngx_strdup_ntchar(cf->pool, val, (char *)params[1].data);
-        return (rval == NGX_OK) ? NGX_CONF_OK : errmsg_expect;
-    }
-
     if ((nelts == 3) && !ngx_strcmp_ntchar(&params[0], "expect")) {
-        ngx_str_t  *val = ngx_array_push(&match->expect);
-        ngx_uint_t *cmp = ngx_array_push(&match->expect_cmp);
-        if (!val || !cmp) {
+        ngx_str_t    *val = ngx_array_push(&match->expect);
+        ngx_regex_t **vre = ngx_array_push(&match->expect_re);
+        ngx_uint_t   *cmp = ngx_array_push(&match->expect_cmp);
+        if (!val || !vre || !cmp) {
             return  errmsg_expect;
         }
         ngx_int_t rval = ngx_strdup_ntchar(cf->pool, val, (char *)params[2].data);
@@ -1070,6 +1094,21 @@ _hc_stream_block_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         } else {
             return "unexpected arguments at \"expect\" directive processing";
         }
+
+        if ((*cmp == NGX_HEALTHCHECK_CMP_LK) || (*cmp == NGX_HEALTHCHECK_CMP_NL)) {
+            ngx_regex_compile_t rc = (ngx_regex_compile_t) {
+                .pool = cf->pool,
+                .options = NGX_REGEX_CASELESS,
+            };
+            rc.pattern = (ngx_str_t) { .len = val->len, .data = val->data };
+            if (ngx_regex_compile(&rc) != NGX_OK) {
+                return "can't interpret \"expect\" as regex pattern";
+            }
+            *vre = rc.regex;
+        } else {
+            *vre = NULL;
+        }
+
         return NGX_CONF_OK;
     }
 
@@ -1099,8 +1138,9 @@ _hc_stream_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_memzero(match, sizeof(ngx_healthcheck_http_match_t));
     ngx_strdup_ntchar(cf->pool, &match->name, (char *)(((ngx_str_t *)cf->args->elts)[1]).data);
 
-    ngx_array_init(&match->expect,     cf->pool, 32, sizeof(ngx_str_t));
-    ngx_array_init(&match->expect_cmp, cf->pool, 32, sizeof(ngx_uint_t));
+    ngx_array_init(&match->expect,     cf->pool, 16, sizeof(ngx_str_t));
+    ngx_array_init(&match->expect_re,  cf->pool, 16, sizeof(ngx_regex_t *));
+    ngx_array_init(&match->expect_cmp, cf->pool, 16, sizeof(ngx_uint_t));
 
     cf->handler = _hc_stream_block_match;
     cf->handler_conf = match;

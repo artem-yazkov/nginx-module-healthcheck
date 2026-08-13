@@ -32,7 +32,6 @@ typedef struct ngx_healthcheck_reqmng_request_s {
     ngx_healthcheck_stream_hc_t          *hc_stream;
     struct sockaddr                      *sockaddr;
     socklen_t                             socklen;
-    //ngx_str_t                            *conn_name;
 
     ngx_healthcheck_reqmng_on_complete_f  on_complete;
     void                                 *u_data_ctx;
