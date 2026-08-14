@@ -44,7 +44,7 @@ ngx_strcmp_str(ngx_str_t *left, ngx_str_t *right)
 }
 
 ngx_int_t
-ngx_strcasecmp_str(ngx_str_t *left, ngx_str_t *right)
+ngx_healthcheck_strcasecmp_str(ngx_str_t *left, ngx_str_t *right)
 {
     if (left->len < right->len) {
         return -1;
@@ -292,7 +292,7 @@ _hc_http_postconfiguration(ngx_conf_t *cf)
         if (hc->match_name.len) {
             for (ngx_uint_t imatch = 0; imatch < hmc->matches.nelts; imatch ++) {
                 ngx_healthcheck_http_match_t *match = &(((ngx_healthcheck_http_match_t *)hmc->matches.elts)[imatch]);
-                if (ngx_strcasecmp_str(&match->name, &hc->match_name) == 0) {
+                if (ngx_healthcheck_strcasecmp_str(&match->name, &hc->match_name) == 0) {
                     hc->match = match;
                     break;
                 }
@@ -678,7 +678,7 @@ _hc_http_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     for (ngx_uint_t imatch = 0; imatch < mcf->matches.nelts; imatch ++) {
         ngx_healthcheck_http_match_t *match = &(((ngx_healthcheck_http_match_t *)mcf->matches.elts)[imatch]);
-        if (!ngx_strcasecmp_str(name, &match->name)) {
+        if (!ngx_healthcheck_strcasecmp_str(name, &match->name)) {
             return "\"match\" blocks names must be unique";
         }
     }
@@ -860,7 +860,7 @@ static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
 
         for (ngx_uint_t iuc = 0; iuc < umc->upstreams.nelts; iuc++) {
             ngx_stream_upstream_srv_conf_t *usc = (((ngx_stream_upstream_srv_conf_t **)umc->upstreams.elts)[iuc]);
-            if (ngx_strcasecmp_str(&hc->upstream_name, &usc->host) == 0) {
+            if (ngx_healthcheck_strcasecmp_str(&hc->upstream_name, &usc->host) == 0) {
                 if (usc->flags & NGX_STREAM_UPSTREAM_CREATE) {
                     hc->upstream = usc;
                     break;
@@ -878,7 +878,7 @@ static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
             for (ngx_uint_t imatch = 0; imatch < hmc->matches.nelts; imatch ++) {
                 ngx_healthcheck_stream_match_t *match =
                         &(((ngx_healthcheck_stream_match_t *)hmc->matches.elts)[imatch]);
-                if (ngx_strcasecmp_str(&hc->match_name, &match->name) == 0) {
+                if (ngx_healthcheck_strcasecmp_str(&hc->match_name, &match->name) == 0) {
                     hc->match = match;
                     break;
                 }

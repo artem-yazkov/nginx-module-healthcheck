@@ -127,12 +127,13 @@ typedef struct ngx_healthcheck_stream_main_s {
     ngx_ssl_t         ssl;
 } ngx_healthcheck_stream_main_t;
 
+ngx_int_t
+ngx_healthcheck_strcasecmp_str(ngx_str_t *left, ngx_str_t *right);
 
 void *
 ngx_healthcheck_uphc_insert(ngx_pool_t *pool, ngx_rbtree_t *tree, void *upstream, void *hc);
 
 ngx_array_t *
 ngx_healthcheck_uphc_lookup(ngx_rbtree_t *tree, void *upstream);
-
 
 #endif

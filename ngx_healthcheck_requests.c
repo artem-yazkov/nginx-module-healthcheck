@@ -460,13 +460,58 @@ _reqmng_on_complete(reqmng_ctx_t *ctx)
 }
 
 static void
+_reqmng_udp_tcp_on_complete_check_match(reqmng_ctx_t *ctx)
+{
+    if (ctx->recv_data) {
+        size_t    len  = ctx->recv_data->last - ctx->recv_data->pos;
+        ngx_str_t recv = { .len = len, .data = ctx->recv_data->pos };
+        ngx_healthcheck_stream_match_t *m = ctx->hc_stream->match;
+
+        for (ngx_uint_t ie = 0; ie < m->expect.nelts; ie++) {
+            ngx_str_t   *expect = (ngx_str_t *)m->expect.elts + ie;
+            ngx_regex_t *expect_re = *((ngx_regex_t **)m->expect_re.elts + ie);
+            ngx_uint_t  *expect_cmp = (ngx_uint_t *)m->expect_cmp.elts + ie;
+
+            if (*expect_cmp == NGX_HEALTHCHECK_CMP_EQ) {
+                ctx->result = ngx_healthcheck_strcasecmp_str(&recv, expect) == 0 ? NGX_OK : NGX_ERROR;
+
+            } else if (*expect_cmp == NGX_HEALTHCHECK_CMP_NE) {
+                ctx->result = ngx_healthcheck_strcasecmp_str(&recv, expect) != 0 ? NGX_OK : NGX_ERROR;
+
+            } else if (*expect_cmp == NGX_HEALTHCHECK_CMP_LK) {
+                ctx->result = ngx_regex_exec(expect_re, &recv, NULL, 0) >= 0 ? NGX_OK : NGX_ERROR;
+
+            } else if (*expect_cmp == NGX_HEALTHCHECK_CMP_NL) {
+                ctx->result = ngx_regex_exec(expect_re, &recv, NULL, 0) == NGX_REGEX_NO_MATCHED ?
+                        NGX_OK : NGX_ERROR;
+            }
+            if (ctx->result != NGX_OK) {
+                break;
+            }
+        }
+    } else {
+        ctx->result = NGX_ERROR;
+    }
+}
+
+static void
 _reqmng_udp_on_complete(reqmng_ctx_t *ctx)
 {
-    if (ctx->result == NGX_OK && ctx->recv_data) {
-        size_t len = ctx->recv_data->last - ctx->recv_data->pos;
+    if (ctx->result == NGX_OK) {
+        if (ctx->hc_stream && ctx->hc_stream->match) {
+            _reqmng_udp_tcp_on_complete_check_match(ctx);
 
-        ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_udp_on_complete:: %V -> %uz bytes: \"%*s\"",
-                      &ctx->conn_name, len, len, ctx->recv_data->pos);
+        } else if (ctx->hc_stream) {
+            if (ctx->recv_data) {
+                size_t    len  = ctx->recv_data->last - ctx->recv_data->pos;
+                ngx_str_t recv = { .len = len, .data = ctx->recv_data->pos };
+                ngx_str_t expect = ngx_string("Destination Unreachable");
+                ctx->result = ngx_healthcheck_strcasecmp_str(&recv, &expect) != 0 ? NGX_OK : NGX_ERROR;
+            } // OK otherwise
+        } else {
+            ctx->result = NGX_ERROR;
+        }
+
         _reqmng_on_complete(ctx);
     } else {
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_udp_on_complete:: %V failed, result=%i",
@@ -478,11 +523,16 @@ _reqmng_udp_on_complete(reqmng_ctx_t *ctx)
 static void
 _reqmng_tcp_on_complete(reqmng_ctx_t *ctx)
 {
-    if (ctx->result == NGX_OK && ctx->recv_data) {
-        size_t len = ctx->recv_data->last - ctx->recv_data->pos;
+    if (ctx->result == NGX_OK) {
+        if (ctx->hc_stream && ctx->hc_stream->match) {
+            _reqmng_udp_tcp_on_complete_check_match(ctx);
 
-        ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_tcp_on_complete:: %V -> %uz bytes: \"%*s\"",
-                      &ctx->conn_name, len, len, ctx->recv_data->pos);
+        } else if (ctx->hc_stream) {
+            ctx->result = ctx->recv_data ? NGX_OK : NGX_ERROR;
+        } else {
+            ctx->result = NGX_ERROR;
+        }
+
         _reqmng_on_complete(ctx);
     } else {
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_tcp_on_complete:: %V failed, result=%i",
