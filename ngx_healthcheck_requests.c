@@ -334,8 +334,16 @@ _req_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
 static size_t
 _reqmng_udp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 {
-    const char *req_data = "UDP Request";
-    size_t req_data_len = ngx_strlen(req_data);
+    char  *req_data;
+    size_t req_data_len;
+
+    if (ctx->hc_stream && ctx->hc_stream->match && ctx->hc_stream->match->send.len) {
+        req_data     = (char *)ctx->hc_stream->match->send.data;
+        req_data_len = ctx->hc_stream->match->send.len;
+    } else {
+        req_data     = "nginx health check";
+        req_data_len = ngx_strlen(req_data);
+    }
 
     if (data && (size >= req_data_len)) {
         (void) ngx_cpymem(data, req_data, req_data_len);
@@ -346,8 +354,16 @@ _reqmng_udp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 static size_t
 _reqmng_tcp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 {
-    const char *req_data = "TCP Request";
-    size_t req_data_len = ngx_strlen(req_data);
+    char  *req_data;
+    size_t req_data_len;
+
+    if (ctx->hc_stream && ctx->hc_stream->match && ctx->hc_stream->match->send.len) {
+        req_data     = (char *)ctx->hc_stream->match->send.data;
+        req_data_len = ctx->hc_stream->match->send.len;
+    } else {
+        req_data     = "nginx health check";
+        req_data_len = ngx_strlen(req_data);
+    }
 
     if (data && (size >= req_data_len)) {
         (void) ngx_cpymem(data, req_data, req_data_len);
@@ -358,17 +374,21 @@ _reqmng_tcp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 static size_t
 _reqmng_http_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 {
-    char *req_data = ""
-        "GET /api/health HTTP/1.1"                  "\r\n"
-        "Host: 127.0.0.1"                           "\r\n"
+    u_char    hdata[NGX_SOCKADDR_STRLEN];
+    size_t    hlen = ngx_sock_ntop((struct sockaddr *)&ctx->sockaddr, ctx->socklen, hdata, NGX_SOCKADDR_STRLEN, 1);
+    ngx_str_t host = { .len = hlen, .data = hdata };
+    ngx_str_t uri = (ctx->hc_http && ctx->hc_http->uri.len) ? ctx->hc_http->uri : (ngx_str_t)ngx_string("/");
+    char *req_fmt = ""
+        "GET %V HTTP/1.1"                           "\r\n"
+        "Host: %V"                                  "\r\n"
         "User-Agent: nginx-healthcheck"             "\r\n"
         "Connection: close"                         "\r\n\r\n";
-    size_t req_data_len = ngx_strlen(req_data);
-
-    if (data && (size >= req_data_len)) {
-        (void) ngx_cpymem(data, req_data, req_data_len);
+    if (!size) {
+        return ngx_strlen(req_fmt) + uri.len + sizeof(hdata);
     }
-    return req_data_len;
+    u_char *end = ngx_slprintf(data, data + size, req_fmt, &uri, &host);
+
+    return end - data;
 }
 
 static size_t
@@ -408,7 +428,7 @@ _reqmng_grpc_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
         0x00, 0x07, 0x3a, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x65,
         0x04, 0x68, 0x74, 0x74, 0x70,
 
-        /* :authority = 127.0.0.1:50051 */
+        /* :authority */
         0x00, 0x0a, 0x3a, 0x61, 0x75, 0x74, 0x68, 0x6f, 0x72,
         0x69, 0x74, 0x79,
         0x0e, 0x31, 0x32, 0x37, 0x2e, 0x30, 0x2e, 0x30, 0x2e,
