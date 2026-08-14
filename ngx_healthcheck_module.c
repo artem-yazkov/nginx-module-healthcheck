@@ -61,7 +61,7 @@ ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
 static void
 ngx_http_reqmng_on_complete(ngx_healthcheck_reqmng_info_t *info)
 {
-    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0, "ngx_http_reqmng_on_complete:: result: %i", info->result);
+    ngx_log_debug(NGX_LOG_WARN, ngx_cycle->log, 0, "ngx_http_reqmng_on_complete:: result: %i", info->result);
     ngx_hc_check_finished(info->u_data_ctx, info->u_data_pool, info->u_data, info->result == NGX_OK);
 }
 

@@ -239,6 +239,14 @@ _hc_http_is_peer_down(
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
         ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name, (struct sockaddr *)&peer->sockaddr, peer->socklen);
+
+        u_char    hdata[NGX_SOCKADDR_STRLEN];
+        size_t    hlen = ngx_sock_ntop((struct sockaddr *)peer->sockaddr, peer->socklen, hdata, NGX_SOCKADDR_STRLEN, 1);
+        ngx_str_t host = { .len = hlen, .data = hdata };
+
+        ngx_log_debug(NGX_LOG_WARN, ngx_cycle->log, 0,
+                      "_hc_http_is_peer_down:: hc_peer: %p, host: %V", hc_peer, &host);
+
         if (hc_peer && hc_peer->down) {
             return 1;
         }

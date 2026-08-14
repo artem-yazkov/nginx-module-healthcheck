@@ -313,6 +313,7 @@ ngx_hc_lookup(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,
     }
 
     h = ctx->hash;
+
     key.upstream = *name;
     key.sockaddr = sa;
     key.socklen = socklen;
@@ -537,10 +538,16 @@ ngx_hc_mark_peer_cb(ngx_hc_peer_ref_t *peer_ref, void *data)
     if (peer_ref->name == NULL || peer_ref->sockaddr == NULL) {
         return;
     }
-
     value = ngx_hc_hash_insert(mc->ctx->hash, mc->pool,
                                peer_ref->name, peer_ref->sockaddr, peer_ref->socklen,
                                &mc->ctx->peer_count);
+
+    u_char    hdata[NGX_SOCKADDR_STRLEN];
+    size_t    hlen = ngx_sock_ntop((struct sockaddr *)&value->sockaddr, value->socklen, hdata, NGX_SOCKADDR_STRLEN, 1);
+    ngx_str_t host = { .len = hlen, .data = hdata };
+    ngx_log_debug(NGX_LOG_WARN, ngx_cycle->log, 0,
+                  "_hc_http_is_peer_down:: value: %p, peer host: %V", value, &host);
+
     if (value == NULL) {
         return;
     }
