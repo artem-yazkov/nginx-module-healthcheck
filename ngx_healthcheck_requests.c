@@ -541,6 +541,134 @@ _reqmng_tcp_on_complete(reqmng_ctx_t *ctx)
     }
 }
 
+static ngx_int_t
+_reqmng_http_on_complete_check_code(reqmng_ctx_t *ctx, ngx_str_t *version, ngx_str_t *code, ngx_str_t *reason)
+{
+    ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                 "_reqmng_http_on_complete_check_code:: version: \"%V\", code: \"%V\", reason: \"%V\"",
+                 &version, &code, &reason);
+
+    if (!ctx->hc_http || !code || !code->len) {
+        ctx->result = NGX_ERROR;
+        return ctx->result;
+    }
+    ngx_int_t code_i = ngx_atoi(code->data, code->len);
+    if (code_i < 0) {
+        ctx->result = NGX_ERROR;
+        return ctx->result;
+    }
+
+    if (!ctx->hc_http->match) {
+        ctx->result = (code_i >= 200 && code_i < 400) ? NGX_OK : NGX_ERROR;
+    } else {
+        ngx_array_t *codes_max = &ctx->hc_http->match->stat_codes_max;
+        ngx_array_t *codes_min = &ctx->hc_http->match->stat_codes_min;
+        ngx_array_t *codes_not = &ctx->hc_http->match->stat_codes_not;
+
+        for (ngx_uint_t ic = 0; ic < codes_max->nelts; ic++) {
+            ngx_uint_t *code_max = (ngx_uint_t *)codes_max->elts + ic;
+            ngx_uint_t *code_min = (ngx_uint_t *)codes_min->elts + ic;
+            ngx_uint_t *code_not = (ngx_uint_t *)codes_not->elts + ic;
+
+            if (*code_not) {
+                ctx->result = ((ngx_uint_t)code_i >= *code_min && (ngx_uint_t)code_i <= *code_max) ?
+                        NGX_ERROR : NGX_OK;
+            } else {
+                ctx->result = ((ngx_uint_t)code_i >= *code_min && (ngx_uint_t)code_i <= *code_max) ?
+                        NGX_OK : NGX_ERROR;
+            }
+            if (ctx->result != NGX_OK) {
+                break;
+            }
+        }
+    }
+
+    return ctx->result;
+}
+
+static ngx_int_t
+_reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name, ngx_str_t *value)
+{
+    ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                 "_reqmng_http_on_complete_check_header:: header name: \"%V\", header value: \"%V\"",
+                  &name, &value);
+
+    if (!ctx->hc_http || !name || !value || !name->len) {
+        ctx->result = NGX_ERROR;
+        return ctx->result;
+    }
+    if (!ctx->hc_http->match) {
+        return NGX_OK;
+    } else {
+        ngx_array_t *names   = &ctx->hc_http->match->head_names;
+        ngx_array_t *vals    = &ctx->hc_http->match->head_vals;
+        ngx_array_t *vals_re = &ctx->hc_http->match->head_vals_re;
+        ngx_array_t *cmps    = &ctx->hc_http->match->head_cmp;
+
+        for (ngx_uint_t in = 0; in < names->nelts; in++) {
+            ngx_str_t   *val    = (ngx_str_t *)vals->elts + in;
+            ngx_regex_t *val_re = *((ngx_regex_t **)vals_re->elts + in);
+            ngx_uint_t  *cmp    = (ngx_uint_t *)cmps->elts + in;
+
+            if (*cmp == NGX_HEALTHCHECK_CMP_EQ) {
+                ctx->result = ngx_healthcheck_strcasecmp_str(value, val) == 0 ? NGX_OK : NGX_ERROR;
+
+            } else if (*cmp == NGX_HEALTHCHECK_CMP_NE) {
+                ctx->result = ngx_healthcheck_strcasecmp_str(value, val) != 0 ? NGX_OK : NGX_ERROR;
+
+            } else if (*cmp == NGX_HEALTHCHECK_CMP_LK) {
+                ctx->result = ngx_regex_exec(val_re, value, NULL, 0) >= 0 ? NGX_OK : NGX_ERROR;
+
+            } else if (*cmp == NGX_HEALTHCHECK_CMP_NL) {
+                ctx->result = ngx_regex_exec(val_re, value, NULL, 0) == NGX_REGEX_NO_MATCHED ?
+                        NGX_OK : NGX_ERROR;
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
+static ngx_int_t
+_reqmng_http_on_complete_check_body(reqmng_ctx_t *ctx, ngx_str_t *body)
+{
+    ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete_check_body:: \"%V\"", &body);
+
+    if (!ctx->hc_http || !body || !body->len) {
+        ctx->result = NGX_ERROR;
+        return ctx->result;
+    }
+    if (!ctx->hc_http->match) {
+        return NGX_OK;
+    } else {
+        ngx_array_t *vals    = &ctx->hc_http->match->body_vals;
+        ngx_array_t *vals_re = &ctx->hc_http->match->body_vals_re;
+        ngx_array_t *cmps    = &ctx->hc_http->match->body_cmp;
+
+        for (ngx_uint_t in = 0; in < vals->nelts; in++) {
+            ngx_str_t   *val    = (ngx_str_t *)vals->elts + in;
+            ngx_regex_t *val_re = *((ngx_regex_t **)vals_re->elts + in);
+            ngx_uint_t  *cmp    = (ngx_uint_t *)cmps->elts + in;
+
+            if (*cmp == NGX_HEALTHCHECK_CMP_EQ) {
+                ctx->result = ngx_healthcheck_strcasecmp_str(body, val) == 0 ? NGX_OK : NGX_ERROR;
+
+            } else if (*cmp == NGX_HEALTHCHECK_CMP_NE) {
+                ctx->result = ngx_healthcheck_strcasecmp_str(body, val) != 0 ? NGX_OK : NGX_ERROR;
+
+            } else if (*cmp == NGX_HEALTHCHECK_CMP_LK) {
+                ctx->result = ngx_regex_exec(val_re, body, NULL, 0) >= 0 ? NGX_OK : NGX_ERROR;
+
+            } else if (*cmp == NGX_HEALTHCHECK_CMP_NL) {
+                ctx->result = ngx_regex_exec(val_re, body, NULL, 0) == NGX_REGEX_NO_MATCHED ?
+                        NGX_OK : NGX_ERROR;
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
 static void
 _reqmng_http_on_complete(reqmng_ctx_t *ctx)
 {
@@ -562,9 +690,9 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
                     ngx_str_t version = { .data = line.data + caps[2], .len = (size_t)(caps[3] - caps[2]) };
                     ngx_str_t code =    { .data = line.data + caps[4], .len = (size_t)(caps[5] - caps[4]) };
                     ngx_str_t reason =  { .data = line.data + caps[6], .len = (size_t)(caps[7] - caps[6]) };
-                    ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
-                                  "_reqmng_http_on_complete:: version: \"%V\", code: \"%V\", reason: \"%V\"",
-                                  &version, &code, &reason);
+                    if (_reqmng_http_on_complete_check_code(ctx, &version, &code, &reason) != NGX_OK) {
+                        break;
+                    }
                 } else {
                     tok = NULL;
                     break;
@@ -576,16 +704,18 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
                 if (rc == 3) {
                     ngx_str_t name  = { .data = line.data + caps[2], .len = (size_t)(caps[3] - caps[2]) };
                     ngx_str_t value = { .data = line.data + caps[4], .len = (size_t)(caps[5] - caps[4]) };
-                    ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
-                                  "_reqmng_http_on_complete:: header name: \"%V\", header value: \"%V\"",
-                                  &name, &value);
+                    if (_reqmng_http_on_complete_check_header(ctx, &name, &value) != NGX_OK) {
+                        break;
+                    }
                 } else {
                     tok = NULL;
                     break;
                 }
             } else {
-                ngx_str_t line = { .len = buf->last - pos, .data = pos };
-                ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete:: body: \"%V\"", &line);
+                ngx_str_t body = { .len = buf->last - pos, .data = pos };
+                if (_reqmng_http_on_complete_check_body(ctx, &body) != NGX_OK) {
+                    break;
+                }
                 break;
             }
         }
