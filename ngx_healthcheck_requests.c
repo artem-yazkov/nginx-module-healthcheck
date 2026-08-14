@@ -168,7 +168,7 @@ _req_on_write(ngx_event_t  *wev)
     reqmng_ctx_t     *ctx = c->data;
 
     if (wev->timedout) {
-        ngx_log_error(NGX_LOG_ERR, wev->log, NGX_ETIMEDOUT,
+        ngx_log_debug(NGX_LOG_ERR, wev->log, NGX_ETIMEDOUT,
                       "_req_on_write:: connect/send timeout to %V", ctx->conn_name);
         _req_finalize(ctx, NGX_ETIMEDOUT);
         return;
@@ -229,7 +229,7 @@ _req_on_read(ngx_event_t  *rev)
 
     if (rev->timedout) {
         if (!ctx->recv_data || ctx->recv_data->last == ctx->recv_data->end) {
-            ngx_log_error(NGX_LOG_ERR, rev->log, NGX_ETIMEDOUT,
+            ngx_log_debug(NGX_LOG_ERR, rev->log, NGX_ETIMEDOUT,
                           "_req_on_read:: read timeout from %V", ctx->conn.name);
             _req_finalize(ctx, NGX_ETIMEDOUT);
         } else {
@@ -564,9 +564,9 @@ _reqmng_tcp_on_complete(reqmng_ctx_t *ctx)
 static ngx_int_t
 _reqmng_http_on_complete_check_code(reqmng_ctx_t *ctx, ngx_str_t *version, ngx_str_t *code, ngx_str_t *reason)
 {
-    ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
-                 "_reqmng_http_on_complete_check_code:: version: \"%V\", code: \"%V\", reason: \"%V\"",
-                 &version, &code, &reason);
+    ngx_log_debug(NGX_LOG_ERR, ctx->log, 0,
+                  "_reqmng_http_on_complete_check_code:: version: \"%V\", code: \"%V\", reason: \"%V\"",
+                  version, code, reason);
 
     if (!ctx->hc_http || !code || !code->len) {
         ctx->result = NGX_ERROR;
@@ -609,9 +609,9 @@ _reqmng_http_on_complete_check_code(reqmng_ctx_t *ctx, ngx_str_t *version, ngx_s
 static ngx_int_t
 _reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name, ngx_str_t *value)
 {
-    ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+    ngx_log_debug(NGX_LOG_ERR, ctx->log, 0,
                  "_reqmng_http_on_complete_check_header:: header name: \"%V\", header value: \"%V\"",
-                  &name, &value);
+                  name, value);
 
     if (!ctx->hc_http || !name || !value || !name->len) {
         ctx->result = NGX_ERROR;
@@ -652,7 +652,7 @@ _reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name, ngx_st
 static ngx_int_t
 _reqmng_http_on_complete_check_body(reqmng_ctx_t *ctx, ngx_str_t *body)
 {
-    ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete_check_body:: \"%V\"", &body);
+    ngx_log_debug(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete_check_body:: \"%V\"", body);
 
     if (!ctx->hc_http || !body || !body->len) {
         ctx->result = NGX_ERROR;
@@ -705,7 +705,6 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
             if ((iline == 0) && line.len) {
                 int caps[12];
                 ngx_int_t rc = ngx_regex_exec(ctx->hc_http->regex_h1_status, &line, caps, 12);
-
                 if (rc == 4) {
                     ngx_str_t version = { .data = line.data + caps[2], .len = (size_t)(caps[3] - caps[2]) };
                     ngx_str_t code =    { .data = line.data + caps[4], .len = (size_t)(caps[5] - caps[4]) };
@@ -741,14 +740,14 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
         }
         if (!tok) {
             size_t len = buf->last - buf->pos;
-            ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+            ngx_log_debug(NGX_LOG_ERR, ctx->log, 0,
                           "_reqmng_http_on_complete:: unexpected HTTP response from \"%V\": \"%*s\"",
                           &ctx->conn_name, len, buf->pos);
             ctx->result = NGX_ERROR;
         }
         _reqmng_on_complete(ctx);
     } else {
-        ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete:: %V failed, result=%i",
+        ngx_log_debug(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete:: %V failed, result=%i",
                       &ctx->conn_name, ctx->result);
         _reqmng_on_complete(ctx);
     }

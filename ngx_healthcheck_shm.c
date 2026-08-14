@@ -798,7 +798,7 @@ ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
         value->fall_count++;
         value->rise_count = 0;
     }
-
+    value->down = !ok;
     value->access_time = now;
     value->next_check = now + value->interval;
     value->owner = NGX_INVALID_PID;

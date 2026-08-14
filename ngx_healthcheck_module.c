@@ -18,7 +18,7 @@ ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
             ngx_rbtree_min(hmc->upstreams_hcs.root, hmc->upstreams_hcs.sentinel);
 
     for (; rbnode; rbnode = ngx_rbtree_next(&hmc->upstreams_hcs, rbnode)) {
-        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+        ngx_log_debug(NGX_LOG_WARN, ngx_cycle->log, 0,
                 "-> HTTP upstream name \"%V\"", &((ngx_http_upstream_srv_conf_t *) rbnode->key)->host);
 
         ngx_http_upstream_srv_conf_t  *usc = (ngx_http_upstream_srv_conf_t *) rbnode->key;
@@ -61,7 +61,7 @@ ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
 static void
 ngx_http_reqmng_on_complete(ngx_healthcheck_reqmng_info_t *info)
 {
-    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0, "ngx_http_reqmng_on_complete");
+    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0, "ngx_http_reqmng_on_complete:: result: %i", info->result);
     ngx_hc_check_finished(info->u_data_ctx, info->u_data_pool, info->u_data, info->result == NGX_OK);
 }
 
@@ -76,7 +76,7 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_hc
     ngx_http_upstream_srv_conf_t *usc = value->upstream;
     ngx_array_t *healthchecks         = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, usc);
 
-    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "http on_healthcheck: \"%*s\", upstream: \"%V\" (%ui)",
+    ngx_log_debug(NGX_LOG_EMERG, ngx_cycle->log, 0, "http on_healthcheck: \"%*s\", upstream: \"%V\" (%ui)",
             len, buf, &usc->host, healthchecks->nelts);
 
     ngx_healthcheck_reqmng_request_t request = {
@@ -103,7 +103,7 @@ static ngx_int_t
 ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
 {
     ngx_healthcheck_http_main_t *hmc = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_healthcheck_module);
-    if (!hmc) {
+    if (!hmc || !hmc->healthchecks.nelts) {
         return NGX_OK;
     }
     if (ngx_ssl_create(&hmc->ssl, NGX_SSL_TLSv1_2 | NGX_SSL_TLSv1_3, NULL) != NGX_OK) {
@@ -127,7 +127,7 @@ static void
 ngx_http_healthcheck_exit_process(ngx_cycle_t *cycle)
 {
     ngx_healthcheck_http_main_t *hmc = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_healthcheck_module);
-    if (hmc) {
+    if (hmc && hmc->healthchecks.nelts) {
         ngx_ssl_cleanup_ctx(&hmc->ssl);
     }
 }
@@ -148,7 +148,7 @@ ngx_stream_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
             ngx_rbtree_min(hmc->upstreams_hcs.root, hmc->upstreams_hcs.sentinel);
 
     for (; rbnode; rbnode = ngx_rbtree_next(&hmc->upstreams_hcs, rbnode)) {
-        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+        ngx_log_debug(NGX_LOG_WARN, ngx_cycle->log, 0,
                 "-> STREAM upstream name \"%V\"", &((ngx_stream_upstream_srv_conf_t *) rbnode->key)->host);
 
         ngx_stream_upstream_srv_conf_t  *usc = (ngx_stream_upstream_srv_conf_t *) rbnode->key;
@@ -207,7 +207,7 @@ ngx_stream_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_
     ngx_stream_upstream_srv_conf_t  *usc = value->upstream;
     ngx_array_t *healthchecks = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, usc);
 
-    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "stream on_healthcheck: \"%*s\", upstream: \"%V\" (%ui)",
+    ngx_log_debug(NGX_LOG_EMERG, ngx_cycle->log, 0, "stream on_healthcheck: \"%*s\", upstream: \"%V\" (%ui)",
             len, buf, &usc->host, healthchecks->nelts);
 
     ngx_healthcheck_reqmng_request_t request = {
@@ -234,7 +234,7 @@ static ngx_int_t
 ngx_stream_healthcheck_init_process(ngx_cycle_t *cycle)
 {
     ngx_healthcheck_stream_main_t *hmc = ngx_stream_cycle_get_module_main_conf(cycle, ngx_stream_healthcheck_module);
-    if (!hmc) {
+    if (!hmc || !hmc->healthchecks.nelts) {
         return NGX_OK;
     }
     if (ngx_ssl_create(&hmc->ssl, NGX_SSL_TLSv1_2 | NGX_SSL_TLSv1_3, NULL) != NGX_OK) {
@@ -258,7 +258,7 @@ static void
 ngx_stream_healthcheck_exit_process(ngx_cycle_t *cycle)
 {
     ngx_healthcheck_stream_main_t *hmc = ngx_stream_cycle_get_module_main_conf(cycle, ngx_stream_healthcheck_module);
-    if (hmc) {
+    if (hmc && hmc->healthchecks.nelts) {
         ngx_ssl_cleanup_ctx(&hmc->ssl);
     }
 }
