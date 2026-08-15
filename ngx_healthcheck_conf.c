@@ -408,6 +408,19 @@ _hc_http_create_main_conf(ngx_conf_t *cf)
         ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "ngx_array_init failed");
         return NULL;
     }
+
+#if (NGX_HEALTHCHECK_STRESS)
+    mc->stress.peers    = 1000;
+    mc->stress.delay    = 50;
+    mc->stress.overlap  = 20;
+    mc->stress.interval = 1000;
+    mc->stress.next_idx = 1;          /* 1 -> 127.0.0.1 */
+    mc->stress.prev_count = 0;
+    mc->stress.prev_idxs  = NULL;
+    ngx_str_set(&mc->stress.upstream_name, "hc_stress");
+    mc->stress_enabled = 0;
+#endif
+
     return mc;
 }
 
@@ -493,6 +506,74 @@ _hc_http_directive_health_check_shm(ngx_conf_t *cf, ngx_command_t *cmd, void *co
 
     return NGX_CONF_OK;
 }
+
+
+#if (NGX_HEALTHCHECK_STRESS)
+
+static char *
+_hc_http_directive_health_check_stress(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_healthcheck_http_main_t *mc = conf;
+    ngx_str_t *params = cf->args->elts;
+    ngx_uint_t nelts  = cf->args->nelts;
+
+    mc->stress_enabled = 1;
+
+    for (ngx_uint_t iarg = 1; iarg < nelts; iarg++) {
+        ngx_str_t key = ngx_null_string;
+        ngx_str_t val = ngx_null_string;
+        char     *eqptr;
+
+        if ((eqptr = strchr((char *) params[iarg].data, '='))) {
+            key = (ngx_str_t) {
+                .len  = (size_t) (eqptr - (char *) params[iarg].data),
+                .data = params[iarg].data
+            };
+            val = (ngx_str_t) {
+                .len  = params[iarg].len - key.len - 1,
+                .data = (u_char *) eqptr + 1
+            };
+        } else {
+            key = params[iarg];
+        }
+
+        if (!ngx_strcmp_ntchar(&key, "peers")) {
+            ngx_int_t n = ngx_atoi(val.data, val.len);
+            if (n <= 0) {
+                return "incorrect value for \"peers\" argument";
+            }
+            mc->stress.peers = (ngx_uint_t) n;
+
+        } else if (!ngx_strcmp_ntchar(&key, "delay")) {
+            ngx_msec_t d = ngx_parse_time(&val, 0);
+            if (d == (ngx_msec_t) NGX_ERROR) {
+                return "incorrect value for \"delay\" argument";
+            }
+            mc->stress.delay = d;
+
+        } else if (!ngx_strcmp_ntchar(&key, "overlap")) {
+            ngx_int_t n = ngx_atoi(val.data, val.len);
+            if (n < 0 || n > 100) {
+                return "\"overlap\" must be in range 0..100";
+            }
+            mc->stress.overlap = (ngx_uint_t) n;
+
+        } else if (!ngx_strcmp_ntchar(&key, "interval")) {
+            ngx_msec_t d = ngx_parse_time(&val, 0);
+            if (d == (ngx_msec_t) NGX_ERROR || d == 0) {
+                return "incorrect value for \"interval\" argument";
+            }
+            mc->stress.interval = d;
+
+        } else {
+            return "unknown argument in \"health_check_stress\"";
+        }
+    }
+
+    return NGX_CONF_OK;
+}
+
+#endif /* NGX_HEALTHCHECK_STRESS */
 
 static char *
 _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
@@ -861,6 +942,14 @@ ngx_command_t ngx_healthcheck_conf_http_directives[] = {
       NGX_HTTP_MAIN_CONF_OFFSET,
       0,
       NULL },
+#if (NGX_HEALTHCHECK_STRESS)
+    { ngx_string("health_check_stress"),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_1MORE,
+      _hc_http_directive_health_check_stress,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      0,
+      NULL },
+#endif
     { ngx_string("health_check"),
       NGX_HTTP_LOC_CONF | NGX_CONF_1MORE,
       _hc_http_directive_health_check,
@@ -1095,6 +1184,18 @@ _hc_stream_create_main_conf(ngx_conf_t *cf)
     ngx_array_init (&mc->matches,      cf->pool, 4, sizeof(ngx_healthcheck_stream_match_t));
     ngx_rbtree_init(&mc->upstreams_hcs, &mc->upstreams_hcs_se, ngx_rbtree_insert_value);
 
+#if (NGX_HEALTHCHECK_STRESS)
+    mc->stress.peers    = 1000;
+    mc->stress.delay    = 50;
+    mc->stress.overlap  = 20;
+    mc->stress.interval = 1000;
+    mc->stress.next_idx = 1;          /* 1 -> 127.0.0.1 */
+    mc->stress.prev_count = 0;
+    mc->stress.prev_idxs  = NULL;
+    ngx_str_set(&mc->stress.upstream_name, "hc_stress");
+    mc->stress_enabled = 0;
+#endif
+
     return mc;
 }
 
@@ -1131,6 +1232,74 @@ _hc_stream_directive_health_check_report(ngx_conf_t *cf, ngx_command_t *cmd, voi
 
     return NGX_CONF_OK;
 }
+
+#if (NGX_HEALTHCHECK_STRESS)
+
+static char *
+_hc_stream_directive_health_check_stress(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_healthcheck_stream_main_t *mc = conf;
+    ngx_str_t *params = cf->args->elts;
+    ngx_uint_t nelts  = cf->args->nelts;
+
+    mc->stress_enabled = 1;
+
+    for (ngx_uint_t iarg = 1; iarg < nelts; iarg++) {
+        ngx_str_t key = ngx_null_string;
+        ngx_str_t val = ngx_null_string;
+        char     *eqptr;
+
+        if ((eqptr = strchr((char *) params[iarg].data, '='))) {
+            key = (ngx_str_t) {
+                .len  = (size_t) (eqptr - (char *) params[iarg].data),
+                .data = params[iarg].data
+            };
+            val = (ngx_str_t) {
+                .len  = params[iarg].len - key.len - 1,
+                .data = (u_char *) eqptr + 1
+            };
+        } else {
+            key = params[iarg];
+        }
+
+        if (!ngx_strcmp_ntchar(&key, "peers")) {
+            ngx_int_t n = ngx_atoi(val.data, val.len);
+            if (n <= 0) {
+                return "incorrect value for \"peers\" argument";
+            }
+            mc->stress.peers = (ngx_uint_t) n;
+
+        } else if (!ngx_strcmp_ntchar(&key, "delay")) {
+            ngx_msec_t d = ngx_parse_time(&val, 0);
+            if (d == (ngx_msec_t) NGX_ERROR) {
+                return "incorrect value for \"delay\" argument";
+            }
+            mc->stress.delay = d;
+
+        } else if (!ngx_strcmp_ntchar(&key, "overlap")) {
+            ngx_int_t n = ngx_atoi(val.data, val.len);
+            if (n < 0 || n > 100) {
+                return "\"overlap\" must be in range 0..100";
+            }
+            mc->stress.overlap = (ngx_uint_t) n;
+
+        } else if (!ngx_strcmp_ntchar(&key, "interval")) {
+            ngx_msec_t d = ngx_parse_time(&val, 0);
+            if (d == (ngx_msec_t) NGX_ERROR || d == 0) {
+                return "incorrect value for \"interval\" argument";
+            }
+            mc->stress.interval = d;
+
+        } else {
+            return "unknown argument in \"health_check_stress\"";
+        }
+    }
+
+    return NGX_CONF_OK;
+}
+
+#endif /* NGX_HEALTHCHECK_STRESS */
+
 
 static char *
 _hc_stream_directive_health_check_shm(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
@@ -1405,6 +1574,14 @@ ngx_command_t ngx_healthcheck_conf_stream_directives[] = {
       NGX_HTTP_MAIN_CONF_OFFSET,
       0,
       NULL },
+#if (NGX_HEALTHCHECK_STRESS)
+    { ngx_string("health_check_stress"),
+      NGX_STREAM_MAIN_CONF | NGX_CONF_1MORE,
+      _hc_stream_directive_health_check_stress,
+      NGX_STREAM_MAIN_CONF_OFFSET,
+      0,
+      NULL },
+#endif
     { ngx_string("health_check"),
       NGX_STREAM_SRV_CONF | NGX_CONF_1MORE,
       _hc_stream_directive_health_check,

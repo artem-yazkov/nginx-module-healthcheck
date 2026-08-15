@@ -6,6 +6,7 @@
 /* ==================== HTTP CONTEXT ==================== */
 
 ngx_module_t ngx_http_healthcheck_module;
+ngx_module_t ngx_stream_healthcheck_module;
 
 static void
 ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
@@ -157,12 +158,238 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
     }
 }
 
+#if (NGX_HEALTHCHECK_STRESS)
+
+/* ==================== STRESS TEST HANDLERS ==================== */
+
+/*
+ * Map sequential index to IPv4 in 127.0.0.0/8:
+ *   idx 1 -> 127.0.0.1
+ *   idx 2 -> 127.0.0.2
+ *   ...
+ * Port is fixed at 8080.
+ */
+static void
+ngx_hc_stress_idx_to_addr(ngx_uint_t idx, struct sockaddr_in *sin)
+{
+    ngx_memzero(sin, sizeof(*sin));
+    sin->sin_family = AF_INET;
+    sin->sin_port   = htons(8080);
+    /* keep the top octet at 127; use the low 24 bits of idx */
+    sin->sin_addr.s_addr = htonl(0x7F000000u | (idx & 0x00FFFFFFu));
+}
+
+
+typedef struct {
+    ngx_event_t        ev;
+    ngx_hc_shm_ctx_t  *ctx;
+    ngx_slab_pool_t   *pool;
+    ngx_hc_peer_t     *peer;
+} ngx_hc_stress_probe_t;
+
+
+static void
+ngx_hc_stress_probe_handler(ngx_event_t *ev)
+{
+    ngx_hc_stress_probe_t *p = ev->data;
+
+    /* always report success: the goal is SHM path load, not rise/fall logic */
+    ngx_hc_check_finished(p->ctx, p->pool, p->peer, 1);
+    ngx_free(p);
+}
+
+
+/*
+ * Shared walk body used by both HTTP and stream stress handlers.
+ * st must remain valid for the lifetime of the process (lives in main conf).
+ */
+static void
+ngx_hc_stress_on_walk(ngx_hc_stress_conf_t *st,
+                      ngx_hc_peer_cb_pt cb, void *cb_data)
+{
+    ngx_hc_peer_ref_t   ref = {0};
+    struct sockaddr_in  sa;
+    ngx_uint_t         *idxs;
+    ngx_uint_t          i, n, overlap_n, new_n;
+
+    n = st->peers;
+    if (n == 0) {
+        return;
+    }
+
+    idxs = ngx_alloc(n * sizeof(ngx_uint_t), ngx_cycle->log);
+    if (idxs == NULL) {
+        return;
+    }
+
+    /* ensure persistent storage for the previous batch indices */
+    if (st->prev_idxs == NULL) {
+        st->prev_idxs = ngx_alloc(n * sizeof(ngx_uint_t), ngx_cycle->log);
+        if (st->prev_idxs == NULL) {
+            ngx_free(idxs);
+            return;
+        }
+        st->prev_count = 0;
+    }
+
+    overlap_n = (n * st->overlap) / 100;
+    if (overlap_n > st->prev_count) {
+        overlap_n = st->prev_count;
+    }
+    new_n = n - overlap_n;
+
+    /* reuse first overlap_n indices from the previous batch */
+    for (i = 0; i < overlap_n; i++) {
+        idxs[i] = st->prev_idxs[i];
+    }
+
+    /* append brand-new sequential addresses */
+    for (i = 0; i < new_n; i++) {
+        idxs[overlap_n + i] = st->next_idx++;
+        if (st->next_idx == 0) {
+            /* wrap low 24 bits; skip 0 so we never emit 127.0.0.0 */
+            st->next_idx = 1;
+        }
+    }
+
+    ref.name     = &st->upstream_name;
+    ref.upstream = NULL;
+    ref.interval = st->interval;
+    ref.sockaddr = (struct sockaddr *) &sa;
+    ref.socklen  = sizeof(sa);
+
+    for (i = 0; i < n; i++) {
+        ngx_hc_stress_idx_to_addr(idxs[i], &sa);
+        cb(&ref, cb_data);
+    }
+
+    /* save current batch as the next "previous" window */
+    ngx_memcpy(st->prev_idxs, idxs, n * sizeof(ngx_uint_t));
+    st->prev_count = n;
+
+    ngx_free(idxs);
+
+    ngx_log_error(NGX_LOG_INFO, ngx_cycle->log, 0,
+                  "hc stress walk: peers=%ui overlap=%ui new=%ui next_idx=%ui",
+                  n, overlap_n, new_n, st->next_idx);
+}
+
+
+static void
+ngx_hc_stress_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
+                             ngx_hc_peer_t *value, ngx_msec_t delay)
+{
+    ngx_hc_stress_probe_t *p;
+
+    if (value == NULL) {
+        return;
+    }
+
+    if (delay == 0) {
+        delay = 50;
+    }
+
+    p = ngx_calloc(sizeof(ngx_hc_stress_probe_t), ngx_cycle->log);
+    if (p == NULL) {
+        /* probe failed to start: still must drop the claim ref */
+        ngx_hc_check_finished(ctx, pool, value, 0);
+        return;
+    }
+
+    p->ctx  = ctx;
+    p->pool = pool;
+    p->peer = value;
+
+    p->ev.handler = ngx_hc_stress_probe_handler;
+    p->ev.data    = p;
+    p->ev.log     = ngx_cycle->log;
+
+    ngx_add_timer(&p->ev, delay);
+}
+
+
+static void
+ngx_http_shm_on_walk_stress(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
+{
+    ngx_healthcheck_http_main_t *hmc = walk_ctx;
+    ngx_hc_stress_on_walk(&hmc->stress, cb, cb_data);
+}
+
+
+static void
+ngx_http_shm_on_healthcheck_stress(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
+                                   ngx_hc_peer_t *value)
+{
+    ngx_healthcheck_http_main_t *hmc;
+    ngx_msec_t                   delay = 50;
+
+    hmc = ngx_http_cycle_get_module_main_conf(ngx_cycle, ngx_http_healthcheck_module);
+    if (hmc) {
+        delay = hmc->stress.delay;
+    }
+
+    ngx_hc_stress_on_healthcheck(ctx, pool, value, delay);
+}
+
+
+static void
+ngx_stream_shm_on_walk_stress(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
+{
+    ngx_healthcheck_stream_main_t *hmc = walk_ctx;
+    ngx_hc_stress_on_walk(&hmc->stress, cb, cb_data);
+}
+
+
+static void
+ngx_stream_shm_on_healthcheck_stress(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
+                                     ngx_hc_peer_t *value)
+{
+    ngx_healthcheck_stream_main_t *hmc;
+    ngx_msec_t                     delay = 50;
+
+    hmc = ngx_stream_cycle_get_module_main_conf(ngx_cycle,
+                                               ngx_stream_healthcheck_module);
+    if (hmc) {
+        delay = hmc->stress.delay;
+    }
+
+    ngx_hc_stress_on_healthcheck(ctx, pool, value, delay);
+}
+
+#endif /* NGX_HEALTHCHECK_STRESS */
+
+
 /* ==================== HTTP MODULE CALLBACKS ==================== */
 
 static ngx_int_t
 ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
 {
-    ngx_healthcheck_http_main_t *hmc = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_healthcheck_module);
+    ngx_healthcheck_http_main_t *hmc =
+        ngx_http_cycle_get_module_main_conf(cycle, ngx_http_healthcheck_module);
+
+#if (NGX_HEALTHCHECK_STRESS)
+    if (hmc && hmc->stress_enabled && hmc->shm) {
+        /*
+         * Stress mode is exclusive: real probe handlers are not used.
+         * SSL is not required.
+         */
+        hmc->shm_run = (ngx_hc_run_t) {
+            .zone           = hmc->shm,
+            .on_walk        = ngx_http_shm_on_walk_stress,
+            .walk_ctx       = hmc,
+            .on_healthcheck = ngx_http_shm_on_healthcheck_stress
+        };
+        ngx_hc_start_timers(cycle, &hmc->shm_run);
+
+        ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                      "http healthcheck stress mode enabled: "
+                      "peers=%ui delay=%M overlap=%ui interval=%M",
+                      hmc->stress.peers, hmc->stress.delay,
+                      hmc->stress.overlap, hmc->stress.interval);
+        return NGX_OK;
+    }
+#endif
+
     if (!hmc || !hmc->healthchecks.nelts) {
         return NGX_OK;
     }
@@ -193,8 +420,6 @@ ngx_http_healthcheck_exit_process(ngx_cycle_t *cycle)
 }
 
 /* ==================== STREAM CONTEXT ==================== */
-
-ngx_module_t ngx_stream_healthcheck_module;
 
 static void
 ngx_stream_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
@@ -347,7 +572,28 @@ ngx_stream_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 static ngx_int_t
 ngx_stream_healthcheck_init_process(ngx_cycle_t *cycle)
 {
-    ngx_healthcheck_stream_main_t *hmc = ngx_stream_cycle_get_module_main_conf(cycle, ngx_stream_healthcheck_module);
+    ngx_healthcheck_stream_main_t *hmc =
+        ngx_stream_cycle_get_module_main_conf(cycle, ngx_stream_healthcheck_module);
+
+#if (NGX_HEALTHCHECK_STRESS)
+    if (hmc && hmc->stress_enabled && hmc->shm) {
+        hmc->shm_run = (ngx_hc_run_t) {
+            .zone           = hmc->shm,
+            .on_walk        = ngx_stream_shm_on_walk_stress,
+            .walk_ctx       = hmc,
+            .on_healthcheck = ngx_stream_shm_on_healthcheck_stress
+        };
+        ngx_hc_start_timers(cycle, &hmc->shm_run);
+
+        ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                      "stream healthcheck stress mode enabled: "
+                      "peers=%ui delay=%M overlap=%ui interval=%M",
+                      hmc->stress.peers, hmc->stress.delay,
+                      hmc->stress.overlap, hmc->stress.interval);
+        return NGX_OK;
+    }
+#endif
+
     if (!hmc || !hmc->healthchecks.nelts) {
         return NGX_OK;
     }

@@ -78,6 +78,36 @@ typedef struct ngx_healthcheck_http_loc_s {
     ngx_flag_t fl_report;
 } ngx_healthcheck_http_loc_t;
 
+#if (NGX_HEALTHCHECK_STRESS)
+
+/*
+ * Process-local stress-test configuration and runtime state.
+ * Enabled only when the module is built with -DNGX_HEALTHCHECK_STRESS
+ * and the "health_check_stress" directive is present in the config.
+ *
+ * peers     - how many fake peers to inject on each walk
+ * delay     - stub probe timer duration in on_healthcheck (msec)
+ * overlap   - percent (0..100) of new batch that reuses previous peers
+ * interval  - interval written into each peer_ref / peer object
+ *
+ * next_idx  - next sequential address index (1 -> 127.0.0.1, ...)
+ * prev_idxs - indices emitted on the previous walk (for overlap)
+ * prev_count- number of valid entries in prev_idxs
+ */
+typedef struct {
+    ngx_uint_t    peers;
+    ngx_msec_t    delay;
+    ngx_uint_t    overlap;
+    ngx_msec_t    interval;
+
+    ngx_uint_t    next_idx;
+    ngx_uint_t    prev_count;
+    ngx_uint_t   *prev_idxs;
+    ngx_str_t     upstream_name;
+} ngx_hc_stress_conf_t;
+
+#endif
+
 typedef struct ngx_healthcheck_http_main_s {
     ngx_array_t       healthchecks;
     ngx_array_t       matches;
@@ -90,6 +120,10 @@ typedef struct ngx_healthcheck_http_main_s {
     ngx_shm_zone_t   *shm;
     ngx_hc_run_t      shm_run;
     ngx_ssl_t         ssl;
+#if (NGX_HEALTHCHECK_STRESS)
+    ngx_hc_stress_conf_t  stress;
+    ngx_flag_t            stress_enabled;
+#endif
 } ngx_healthcheck_http_main_t;
 
 
@@ -137,6 +171,10 @@ typedef struct ngx_healthcheck_stream_main_s {
     ngx_shm_zone_t   *shm;
     ngx_hc_run_t      shm_run;
     ngx_ssl_t         ssl;
+#if (NGX_HEALTHCHECK_STRESS)
+    ngx_hc_stress_conf_t  stress;
+    ngx_flag_t            stress_enabled;
+#endif
 } ngx_healthcheck_stream_main_t;
 
 ngx_int_t
