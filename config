@@ -4,7 +4,8 @@ ngx_addon_name=ngx_healthcheck_module
 HEALTHCHECK_SRCS="$ngx_addon_dir/ngx_healthcheck_conf.c \
                   $ngx_addon_dir/ngx_healthcheck_module.c \
                   $ngx_addon_dir/ngx_healthcheck_shm.c \
-                  $ngx_addon_dir/ngx_healthcheck_requests.c"
+                  $ngx_addon_dir/ngx_healthcheck_requests.c \
+                  $ngx_addon_dir/ngx_healthcheck_report.c"
 
 if [ -n "$ngx_module_link" ]; then
     # --- DYNAMIC MODULE BUILD ---
