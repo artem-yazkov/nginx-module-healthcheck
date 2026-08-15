@@ -57,13 +57,6 @@ typedef struct ngx_hc_peer_s {
     struct sockaddr_storage  sockaddr;
     socklen_t                socklen;
 
-    /*
-     * Do NOT store process-local configuration pointers here.
-     * They become dangling after nginx -s reload (config is process-private).
-     * The field is kept for ABI stability but is always NULL.
-     * Probe implementations must obtain any needed upstream context
-     * via other means (name lookup, private module data, etc.).
-     */
     void                    *upstream;
 } ngx_hc_peer_t;
 
