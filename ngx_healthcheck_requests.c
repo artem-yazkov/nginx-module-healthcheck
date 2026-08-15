@@ -948,17 +948,6 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
     ngx_memcpy(&ctx->sockaddr, request->sockaddr, request->socklen);
     ctx->socklen = request->socklen;
 
-    len = ngx_sock_ntop((struct sockaddr *) &ctx->sockaddr, ctx->socklen,
-                        buf, sizeof(buf), 1);
-    if (len) {
-        ctx->conn_name.data = ngx_pnalloc(pool, len);
-        if (ctx->conn_name.data == NULL) {
-            goto failed;
-        }
-        ngx_memcpy(ctx->conn_name.data, buf, len);
-        ctx->conn_name.len = len;
-    }
-
     if (ctx->module_type == NGX_HTTP_MODULE) {
         if (request->hc_http == NULL) {
             goto failed;
@@ -975,6 +964,37 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
 
     } else {
         goto failed;
+    }
+
+    /*
+     * If health_check has an explicit port=N, override the peer address port
+     * used for the probe connection.  The SHM peer key still uses the
+     * upstream peer port; only the outbound check socket is redirected.
+     */
+    {
+        ngx_uint_t  port = NGX_CONF_UNSET_UINT;
+
+        if (ctx->hc_http && ctx->hc_http->port != NGX_CONF_UNSET_UINT) {
+            port = ctx->hc_http->port;
+        } else if (ctx->hc_stream && ctx->hc_stream->port != NGX_CONF_UNSET_UINT) {
+            port = ctx->hc_stream->port;
+        }
+
+        if (port != NGX_CONF_UNSET_UINT) {
+            ngx_inet_set_port((struct sockaddr *) &ctx->sockaddr,
+                              (in_port_t) port);
+        }
+    }
+
+    len = ngx_sock_ntop((struct sockaddr *) &ctx->sockaddr, ctx->socklen,
+                        buf, sizeof(buf), 1);
+    if (len) {
+        ctx->conn_name.data = ngx_pnalloc(pool, len);
+        if (ctx->conn_name.data == NULL) {
+            goto failed;
+        }
+        ngx_memcpy(ctx->conn_name.data, buf, len);
+        ctx->conn_name.len = len;
     }
 
     switch (ctx->proto_type) {

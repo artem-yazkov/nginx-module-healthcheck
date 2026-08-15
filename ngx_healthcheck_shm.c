@@ -619,6 +619,10 @@ typedef struct {
     ngx_uint_t         gen;
 } ngx_hc_mark_ctx_t;
 
+static ngx_msec_t ngx_hc_peer_next_delay(ngx_hc_peer_t *value);
+static ngx_msec_t ngx_hc_peer_apply_config(ngx_hc_peer_t *value,
+                                           ngx_hc_peer_ref_t *peer_ref);
+
 /*
  * Callback from module walk.
  * Takes short-lived locks only around the critical section.
@@ -628,7 +632,7 @@ ngx_hc_mark_peer_cb(ngx_hc_peer_ref_t *peer_ref, void *data)
 {
     ngx_hc_mark_ctx_t  *mc = data;
     ngx_hc_peer_t      *value;
-    ngx_msec_t          now, interval;
+    ngx_msec_t          now, interval, old_interval;
 
     if (peer_ref->name == NULL || peer_ref->sockaddr == NULL) {
         return;
@@ -651,30 +655,30 @@ ngx_hc_mark_peer_cb(ngx_hc_peer_ref_t *peer_ref, void *data)
     /* deliberately NOT storing peer_ref->upstream - process-local pointer
      * would dangle after reload. See comment on ngx_hc_peer_t.upstream. */
 
-    interval = peer_ref->interval ? peer_ref->interval
-                                  : NGX_HC_DEFAULT_INTERVAL;
+    old_interval = value->interval;
+    interval = ngx_hc_peer_apply_config(value, peer_ref);
 
     /*
-     * Always store the (possibly new) interval.  If the peer already
-     * has a timer and is not owned, reschedule immediately so a
-     * config change takes effect promptly.  Owned peers keep their
-     * current schedule; the new interval is applied in check_finished.
+     * If interval changed and the peer is idle (has a timer, not owned),
+     * reschedule immediately so a config change takes effect promptly.
+     * Owned peers keep their current schedule; the new interval/jitter
+     * are applied in check_finished.
      */
-    if (value->interval != interval
+    if (old_interval != interval
         && value->timer_node != NULL
         && value->owner == NGX_INVALID_PID)
     {
         now = ngx_current_msec;
-        value->next_check = now + (ngx_random() % interval);
+        value->next_check = now + ngx_hc_peer_next_delay(value);
         (void) ngx_hc_timer_add_locked(mc->ctx->timers, mc->pool, value);
     }
-    value->interval = interval;
 
     /* schedule only if the peer is not already in the timer tree
        and is not currently owned by a live check */
     if (value->timer_node == NULL && value->owner == NGX_INVALID_PID) {
         now = ngx_current_msec;
-        value->next_check = now + (ngx_random() % interval);
+        /* initial spread across the full interval */
+        value->next_check = now + (ngx_msec_t) (ngx_random() % (interval + 1));
         (void) ngx_hc_timer_add_locked(mc->ctx->timers, mc->pool, value);
     }
 
@@ -897,7 +901,7 @@ ngx_hc_add_peer(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
                 ngx_hc_peer_ref_t *peer_ref)
 {
     ngx_hc_peer_t  *value;
-    ngx_msec_t      now, interval;
+    ngx_msec_t      now, interval, old_interval;
 
     if (ctx == NULL || peer_ref == NULL || peer_ref->name == NULL
         || peer_ref->sockaddr == NULL)
@@ -913,31 +917,31 @@ ngx_hc_add_peer(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
                                &ctx->peer_count);
 
     if (value) {
-        interval = peer_ref->interval ? peer_ref->interval
-                                      : NGX_HC_DEFAULT_INTERVAL;
         /* deliberately NOT storing peer_ref->upstream (dangling after reload) */
         /* Mark as current generation so a concurrent/soon reconcile
          * does not treat a freshly added peer as stale and free it. */
         value->generation = (ngx_uint_t) ctx->generation;
         value->stale_detected = 0;
 
+        old_interval = value->interval;
+        interval = ngx_hc_peer_apply_config(value, peer_ref);
+
         /*
          * Same interval-update logic as mark_peer_cb: reschedule an
          * idle peer immediately when the configured interval changes.
          */
-        if (value->interval != interval
+        if (old_interval != interval
             && value->timer_node != NULL
             && value->owner == NGX_INVALID_PID)
         {
             now = ngx_current_msec;
-            value->next_check = now + (ngx_random() % interval);
+            value->next_check = now + ngx_hc_peer_next_delay(value);
             (void) ngx_hc_timer_add_locked(ctx->timers, pool, value);
         }
-        value->interval = interval;
 
         if (value->timer_node == NULL && value->owner == NGX_INVALID_PID) {
             now = ngx_current_msec;
-            value->next_check = now + (ngx_random() % interval);
+            value->next_check = now + (ngx_msec_t) (ngx_random() % (interval + 1));
             (void) ngx_hc_timer_add_locked(ctx->timers, pool, value);
         }
 
@@ -1124,14 +1128,69 @@ rearm:
 }
 
 /*
+ * Delay until the next probe for this peer.
+ *   next = interval + U[0, jitter]   when jitter > 0
+ *   next = U[interval/2, interval]   otherwise (spread thundering herd)
+ */
+static ngx_msec_t
+ngx_hc_peer_next_delay(ngx_hc_peer_t *value)
+{
+    ngx_msec_t  interval = value->interval ? value->interval
+                                           : NGX_HC_DEFAULT_INTERVAL;
+    ngx_msec_t  jitter   = value->jitter;
+
+    if (jitter > 0) {
+        return interval + (ngx_msec_t) (ngx_random() % (jitter + 1));
+    }
+
+    return (interval / 2) + (ngx_msec_t) (ngx_random() % (interval / 2 + 1));
+}
+
+
+/*
+ * Copy scheduling / threshold parameters from a peer_ref into the SHM peer.
+ * Zero fields in the ref mean "keep default":
+ *   interval -> NGX_HC_DEFAULT_INTERVAL
+ *   fails / passes -> 1
+ *   jitter -> 0
+ * Returns the effective interval (always > 0).
+ */
+static ngx_msec_t
+ngx_hc_peer_apply_config(ngx_hc_peer_t *value, ngx_hc_peer_ref_t *peer_ref)
+{
+    ngx_msec_t  interval;
+
+    interval = peer_ref->interval ? peer_ref->interval
+                                  : NGX_HC_DEFAULT_INTERVAL;
+
+    value->interval = interval;
+    value->jitter   = peer_ref->jitter;
+    value->fails    = peer_ref->fails  ? peer_ref->fails  : 1;
+    value->passes   = peer_ref->passes ? peer_ref->passes : 1;
+
+    return interval;
+}
+
+
+/*
  * Apply the result of a finished probe to the peer fields and drop the
  * strong reference that was taken by the claim.
  * Caller must hold hash+timers mutexes and must have verified that
  * value->owner == ngx_pid (i.e. this is still the claiming worker).
+ *
+ * down is updated only when consecutive counters cross the configured
+ * thresholds (passes / fails from the health_check directive):
+ *   rise_count >= passes  -> down = 0
+ *   fall_count >= fails   -> down = 1
+ * Otherwise the current down state is left unchanged.
  */
 static void
 ngx_hc_peer_apply_result(ngx_hc_peer_t *value, ngx_int_t ok, ngx_msec_t now)
 {
+    ngx_uint_t    passes = value->passes ? value->passes : 1;
+    ngx_uint_t    fails  = value->fails  ? value->fails  : 1;
+    ngx_atomic_t  d, old;
+
     if (ok) {
         value->rise_count++;
         value->fall_count = 0;
@@ -1140,16 +1199,19 @@ ngx_hc_peer_apply_result(ngx_hc_peer_t *value, ngx_int_t ok, ngx_msec_t now)
         value->rise_count = 0;
     }
 
-    /* atomic store of the down flag (readers may observe it lock-free) */
-    {
-        ngx_atomic_t  d = !ok ? 1 : 0;
-        ngx_atomic_t  old;
+    if (value->rise_count >= passes) {
+        d = 0;
+    } else if (value->fall_count >= fails) {
+        d = 1;
+    } else {
+        d = value->down;   /* threshold not reached yet */
+    }
 
-        for ( ;; ) {
-            old = value->down;
-            if (ngx_atomic_cmp_set(&value->down, old, d)) {
-                break;
-            }
+    /* atomic store of the down flag (readers may observe it lock-free) */
+    for ( ;; ) {
+        old = value->down;
+        if (ngx_atomic_cmp_set(&value->down, old, d)) {
+            break;
         }
     }
 
@@ -1236,14 +1298,12 @@ ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
      * promptly and prevents zombie peers.
      */
     if (value->generation == (ngx_uint_t) ctx->generation) {
-        ngx_msec_t  interval = value->interval ? value->interval
-                                               : NGX_HC_DEFAULT_INTERVAL;
         /*
-         * Spread subsequent checks (mean = interval) to avoid
-         * thundering-herd when many probes finish together.
+         * Requeue with interval + optional jitter from health_check config.
+         * When jitter is 0 the helper falls back to [interval/2, interval]
+         * spread to avoid thundering-herd on simultaneous probe completion.
          */
-        value->next_check = now + (interval / 2)
-                            + (ngx_random() % (interval / 2 + 1));
+        value->next_check = now + ngx_hc_peer_next_delay(value);
         (void) ngx_hc_timer_add_locked(ctx->timers, pool, value);
     }
 
@@ -1449,18 +1509,28 @@ ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size)
                 p = ngx_slprintf(p, last,
                                  "  %*s  upstream=%V  "
                                  "status=checking(worker %P)  "
-                                 "down=%A  refs=%A\n",
+                                 "down=%A  refs=%A  "
+                                 "interval=%M  jitter=%M  "
+                                 "fails=%ui/%ui  passes=%ui/%ui\n",
                                  (int) addr_len, addr,
                                  &node->upstream,
-                                 owner, down, refs);
+                                 owner, down, refs,
+                                 peer->interval, peer->jitter,
+                                 peer->fall_count, peer->fails,
+                                 peer->rise_count, peer->passes);
             } else {
                 p = ngx_slprintf(p, last,
                                  "  %*s  upstream=%V  "
                                  "status=free  "
-                                 "down=%A  refs=%A\n",
+                                 "down=%A  refs=%A  "
+                                 "interval=%M  jitter=%M  "
+                                 "fails=%ui/%ui  passes=%ui/%ui\n",
                                  (int) addr_len, addr,
                                  &node->upstream,
-                                 down, refs);
+                                 down, refs,
+                                 peer->interval, peer->jitter,
+                                 peer->fall_count, peer->fails,
+                                 peer->rise_count, peer->passes);
             }
 
             if (p >= last) {

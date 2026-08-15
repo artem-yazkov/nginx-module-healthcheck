@@ -32,14 +32,26 @@ ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
             continue;   /* do not abort the whole walk */
         }
 
-        /* prefer configured interval from the first HC of this upstream */
+        /* prefer configured params from the first HC of this upstream */
         ref.interval = 5000;
+        ref.jitter   = 0;
+        ref.fails    = 1;
+        ref.passes   = 1;
         hcs = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, usc);
         if (hcs && hcs->nelts > 0) {
             ngx_healthcheck_http_hc_t *hc0 =
                 ((ngx_healthcheck_http_hc_t **) hcs->elts)[0];
-            if (hc0 && hc0->interval) {
-                ref.interval = hc0->interval;
+            if (hc0) {
+                if (hc0->interval) {
+                    ref.interval = hc0->interval;
+                }
+                ref.jitter = hc0->jitter;
+                if (hc0->fails) {
+                    ref.fails = hc0->fails;
+                }
+                if (hc0->passes) {
+                    ref.passes = hc0->passes;
+                }
             }
         }
 
@@ -255,6 +267,9 @@ ngx_hc_stress_on_walk(ngx_hc_stress_conf_t *st,
     ref.name     = &st->upstream_name;
     ref.upstream = NULL;
     ref.interval = st->interval;
+    ref.jitter   = 0;
+    ref.fails    = 1;
+    ref.passes   = 1;
     ref.sockaddr = (struct sockaddr *) &sa;
     ref.socklen  = sizeof(sa);
 
@@ -445,13 +460,26 @@ ngx_stream_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
             continue;   /* do not abort the whole walk */
         }
 
+        /* prefer configured params from the first HC of this upstream */
         ref.interval = 5000;
+        ref.jitter   = 0;
+        ref.fails    = 1;
+        ref.passes   = 1;
         hcs = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, usc);
         if (hcs && hcs->nelts > 0) {
             ngx_healthcheck_stream_hc_t *hc0 =
                 ((ngx_healthcheck_stream_hc_t **) hcs->elts)[0];
-            if (hc0 && hc0->interval) {
-                ref.interval = hc0->interval;
+            if (hc0) {
+                if (hc0->interval) {
+                    ref.interval = hc0->interval;
+                }
+                ref.jitter = hc0->jitter;
+                if (hc0->fails) {
+                    ref.fails = hc0->fails;
+                }
+                if (hc0->passes) {
+                    ref.passes = hc0->passes;
+                }
             }
         }
 

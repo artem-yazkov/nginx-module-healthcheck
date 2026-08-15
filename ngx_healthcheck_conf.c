@@ -252,8 +252,10 @@ _hc_http_add_peer(
 {
     ngx_healthcheck_http_main_t *hmc = ngx_http_conf_get_module_main_conf(cf, ngx_http_healthcheck_module);
     ngx_hc_peer_t               *hc_peer;
+    ngx_array_t                 *hcs;
 
-    if (!ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, us)) {
+    hcs = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, us);
+    if (!hcs) {
         return;
     }
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
@@ -262,10 +264,32 @@ _hc_http_add_peer(
 
         ngx_hc_peer_ref_t ref = {
             .name     = &us->host,
-            .sockaddr =  peer->sockaddr,
-            .socklen  =  peer->socklen,
-            .upstream = us
+            .sockaddr = peer->sockaddr,
+            .socklen  = peer->socklen,
+            .upstream = us,
+            .interval = 5000,
+            .jitter   = 0,
+            .fails    = 1,
+            .passes   = 1
         };
+
+        if (hcs->nelts > 0) {
+            ngx_healthcheck_http_hc_t *hc0 =
+                ((ngx_healthcheck_http_hc_t **) hcs->elts)[0];
+            if (hc0) {
+                if (hc0->interval) {
+                    ref.interval = hc0->interval;
+                }
+                ref.jitter = hc0->jitter;
+                if (hc0->fails) {
+                    ref.fails = hc0->fails;
+                }
+                if (hc0->passes) {
+                    ref.passes = hc0->passes;
+                }
+            }
+        }
+
         /* add_peer takes a strong ref; we only need the side-effect of
          * registration / generation refresh, so release immediately. */
         hc_peer = ngx_hc_add_peer(ctx, pool, &ref);
@@ -1053,8 +1077,10 @@ _hc_stream_add_peer(
 {
     ngx_healthcheck_stream_main_t *hmc = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_healthcheck_module);
     ngx_hc_peer_t                 *hc_peer;
+    ngx_array_t                   *hcs;
 
-    if (!ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, us)) {
+    hcs = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, us);
+    if (!hcs) {
         return;
     }
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
@@ -1063,10 +1089,32 @@ _hc_stream_add_peer(
 
         ngx_hc_peer_ref_t ref = {
             .name     = &us->host,
-            .sockaddr =  peer->sockaddr,
-            .socklen  =  peer->socklen,
-            .upstream = us
+            .sockaddr = peer->sockaddr,
+            .socklen  = peer->socklen,
+            .upstream = us,
+            .interval = 5000,
+            .jitter   = 0,
+            .fails    = 1,
+            .passes   = 1
         };
+
+        if (hcs->nelts > 0) {
+            ngx_healthcheck_stream_hc_t *hc0 =
+                ((ngx_healthcheck_stream_hc_t **) hcs->elts)[0];
+            if (hc0) {
+                if (hc0->interval) {
+                    ref.interval = hc0->interval;
+                }
+                ref.jitter = hc0->jitter;
+                if (hc0->fails) {
+                    ref.fails = hc0->fails;
+                }
+                if (hc0->passes) {
+                    ref.passes = hc0->passes;
+                }
+            }
+        }
+
         /* add_peer takes a strong ref; release immediately after registration. */
         hc_peer = ngx_hc_add_peer(ctx, pool, &ref);
         if (hc_peer) {

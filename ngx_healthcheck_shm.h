@@ -15,16 +15,19 @@ typedef struct ngx_hc_shm_ctx_s ngx_hc_shm_ctx_t;
 /* per-peer health and scheduling state (lives in slab, pointed from hash) */
 typedef struct ngx_hc_peer_s {
     ngx_atomic_t             down;
-    ngx_uint_t               rise_count;
-    ngx_uint_t               fall_count;
+    ngx_uint_t               rise_count;    /* consecutive successful probes */
+    ngx_uint_t               fall_count;    /* consecutive failed probes */
     ngx_msec_t               access_time;
 
     ngx_pid_t                owner;
     ngx_msec_t               owner_time;
 
     ngx_msec_t               next_check;
-    ngx_msec_t               interval;
-    ngx_msec_t               create_time;   /* when the peer object was allocated */
+    ngx_msec_t               interval;     /* from health_check interval= */
+    ngx_msec_t               jitter;       /* from health_check jitter=   */
+    ngx_uint_t               fails;        /* down after this many fails  */
+    ngx_uint_t               passes;       /* up after this many passes   */
+    ngx_msec_t               create_time;  /* when the peer object was allocated */
 
     /*
      * Recorded when a peer is first observed as stale (generation mismatch)
@@ -70,13 +73,20 @@ typedef struct ngx_hc_peer_s {
 /* one peer description passed from HTTP/stream modules into the core.
  * name/sockaddr must remain valid for the duration of the callback only.
  * The upstream pointer is NOT stored in shared memory (would dangle after
- * reload). It is available only inside the walk/add callbacks. */
+ * reload). It is available only inside the walk/add callbacks.
+ *
+ * interval / jitter / fails / passes come from the health_check directive
+ * and are copied into the SHM peer on mark/add.  Zero means "use default"
+ * (interval -> NGX_HC_DEFAULT_INTERVAL, fails/passes -> 1, jitter -> 0). */
 typedef struct {
     ngx_str_t            *name;
     struct sockaddr      *sockaddr;
     socklen_t             socklen;
     void                 *upstream;
     ngx_msec_t            interval;
+    ngx_msec_t            jitter;
+    ngx_uint_t            fails;
+    ngx_uint_t            passes;
 } ngx_hc_peer_ref_t;
 
 typedef void (*ngx_hc_peer_cb_pt)(ngx_hc_peer_ref_t *peer_ref, void *data);
