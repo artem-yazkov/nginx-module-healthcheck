@@ -1,5 +1,5 @@
 #include "ngx_healthcheck_conf.h"
-
+#include "ngx_healthcheck_report.h"
 
 ngx_int_t
 ngx_strdup_ntchar(ngx_pool_t *pool, ngx_str_t *dst, char *src)
@@ -129,7 +129,8 @@ extern ngx_module_t ngx_http_proxy_module;
 static ngx_uint_t   ngx_http_generation;
 
 
-void _hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
+void
+_hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
 {
     const char *cmp_names[6] = { " ", "!", "=", "!=", "~", "!~" };
 
@@ -238,14 +239,7 @@ _hc_http_is_peer_down(
 
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
-        ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name, (struct sockaddr *)&peer->sockaddr, peer->socklen);
-
-        u_char    hdata[NGX_SOCKADDR_STRLEN];
-        size_t    hlen = ngx_sock_ntop((struct sockaddr *)peer->sockaddr, peer->socklen, hdata, NGX_SOCKADDR_STRLEN, 1);
-        ngx_str_t host = { .len = hlen, .data = hdata };
-
-        ngx_log_debug(NGX_LOG_WARN, ngx_cycle->log, 0,
-                      "_hc_http_is_peer_down:: hc_peer: %p, host: %V", hc_peer, &host);
+        ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name, (struct sockaddr *)peer->sockaddr, peer->socklen);
 
         if (hc_peer && hc_peer->down) {
             return 1;
@@ -365,6 +359,59 @@ _hc_http_create_main_conf(ngx_conf_t *cf)
 /*
  *  HTTP directive handlers
  */
+
+static char *
+_hc_http_directive_health_check_report(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    //ngx_healthcheck_http_srv_t *sc = conf;
+    //ngx_http_core_srv_conf_t  *csc = ngx_stream_conf_get_module_srv_conf(cf, ngx_stream_core_module);
+
+    //sc->fl_report = 1;
+    //csc->handler = ngx_stream_shm_report;
+
+    return NGX_CONF_OK;
+}
+
+static char *
+_hc_http_directive_health_check_shm(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_healthcheck_http_main_t *mc  = conf;
+
+    ngx_str_t *params = cf->args->elts;
+    ngx_uint_t nelts  = cf->args->nelts;
+
+    for (ngx_uint_t iarg = 1; iarg < nelts; iarg++) {
+        ngx_str_t key = ngx_null_string;
+        ngx_str_t val = ngx_null_string;
+
+        char   *eqptr = NULL;
+
+        if ((eqptr = strchr((char *)params[iarg].data, '='))) {
+            key = (ngx_str_t) {
+                .len = eqptr - (char *)params[iarg].data,
+                .data = params[iarg].data
+            };
+            val = (ngx_str_t) {
+                .len = params[iarg].len - key.len - 1,
+                .data = (u_char *) eqptr + 1
+            };
+        } else {
+            key = params[iarg];
+        }
+
+        if (!ngx_strcmp_ntchar(&key, "name")) {
+            if (!val.len || ngx_strdup_ntchar(cf->pool, &mc->shm_name, (char *)val.data) == NGX_ERROR) {
+                return "incorrect value for \"name\" argument";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "size")) {
+            if (!val.len || (mc->shm_size = (size_t)ngx_parse_size(&val)) == (size_t)NGX_ERROR) {
+                return "incorrect value for \"size\" argument";
+            }
+        }
+    }
+
+    return NGX_CONF_OK;
+}
 
 static char *
 _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
@@ -721,6 +768,18 @@ _hc_http_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 ngx_command_t ngx_healthcheck_conf_http_directives[] = {
+    { ngx_string("health_check_report"),
+      NGX_HTTP_LOC_CONF | NGX_CONF_FLAG,
+      _hc_http_directive_health_check_report,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      0,
+      NULL },
+    { ngx_string("health_check_shm"),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_1MORE,
+      _hc_http_directive_health_check_shm,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      0,
+      NULL },
     { ngx_string("health_check"),
       NGX_HTTP_LOC_CONF | NGX_CONF_1MORE,
       _hc_http_directive_health_check,
@@ -755,7 +814,8 @@ ngx_http_module_t ngx_healthcheck_conf_http = {
 extern ngx_module_t ngx_stream_healthcheck_module;
 static ngx_uint_t   ngx_stream_generation;
 
-void _hc_stream_dbg_main(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
+void
+_hc_stream_dbg_main(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
 {
     const char *cmp_names[6] = { " ", "!", "=", "!=", "~", "!~" };
 
@@ -850,7 +910,7 @@ _hc_stream_is_peer_down(
 
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
-        ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name, (struct sockaddr *) &peer->sockaddr, peer->socklen);
+        ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name, (struct sockaddr *) peer->sockaddr, peer->socklen);
         if (hc_peer && hc_peer->down) {
             return 1;
         }
@@ -858,7 +918,8 @@ _hc_stream_is_peer_down(
     return 0;
 }
 
-static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
+static ngx_int_t
+_hc_stream_postconfiguration(ngx_conf_t *cf)
 {
     ngx_stream_upstream_main_conf_t *umc = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_upstream_module);
     ngx_healthcheck_stream_main_t   *hmc = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_healthcheck_module);
@@ -925,18 +986,94 @@ static ngx_int_t _hc_stream_postconfiguration(ngx_conf_t *cf)
     return NGX_OK;
 }
 
-static void *_hc_stream_create_main_conf(ngx_conf_t *cf)
+static void *
+_hc_stream_create_main_conf(ngx_conf_t *cf)
 {
     ngx_healthcheck_stream_main_t *mc = ngx_pcalloc(cf->pool, sizeof(ngx_healthcheck_stream_main_t));
     if (!mc) {
         ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "ngx_pcalloc allocation failed");
         return NULL;
     }
-    ngx_array_init(&mc->healthchecks, cf->pool, 4, sizeof(ngx_healthcheck_stream_hc_t));
-    ngx_array_init(&mc->matches,      cf->pool, 4, sizeof(ngx_healthcheck_stream_match_t));
+    ngx_array_init (&mc->healthchecks, cf->pool, 4, sizeof(ngx_healthcheck_stream_hc_t));
+    ngx_array_init (&mc->matches,      cf->pool, 4, sizeof(ngx_healthcheck_stream_match_t));
     ngx_rbtree_init(&mc->upstreams_hcs, &mc->upstreams_hcs_se, ngx_rbtree_insert_value);
 
     return mc;
+}
+
+static void *
+_hc_stream_create_srv_conf(ngx_conf_t *cf)
+{
+    ngx_healthcheck_stream_srv_t *sc = ngx_pcalloc(cf->pool, sizeof(ngx_healthcheck_stream_srv_t));
+    if (!sc) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "ngx_pcalloc allocation failed");
+        return NULL;
+    }
+    sc->fl_report = NGX_CONF_UNSET;
+    return sc;
+}
+
+static char *
+_hc_stream_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
+{
+    ngx_healthcheck_stream_srv_t  *pc = parent;
+    ngx_healthcheck_stream_srv_t  *cc = child;
+
+    ngx_conf_merge_value(cc->fl_report, pc->fl_report, 0);
+    return NGX_CONF_OK;
+}
+
+static char *
+_hc_stream_directive_health_check_report(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_healthcheck_stream_srv_t *sc = conf;
+    ngx_stream_core_srv_conf_t  *csc = ngx_stream_conf_get_module_srv_conf(cf, ngx_stream_core_module);
+
+    sc->fl_report = 1;
+    csc->handler = ngx_stream_shm_report;
+
+    return NGX_CONF_OK;
+}
+
+static char *
+_hc_stream_directive_health_check_shm(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_healthcheck_stream_main_t *mc  = conf;
+
+    ngx_str_t *params = cf->args->elts;
+    ngx_uint_t nelts  = cf->args->nelts;
+
+    for (ngx_uint_t iarg = 1; iarg < nelts; iarg++) {
+        ngx_str_t key = ngx_null_string;
+        ngx_str_t val = ngx_null_string;
+
+        char   *eqptr = NULL;
+
+        if ((eqptr = strchr((char *)params[iarg].data, '='))) {
+            key = (ngx_str_t) {
+                .len = eqptr - (char *)params[iarg].data,
+                .data = params[iarg].data
+            };
+            val = (ngx_str_t) {
+                .len = params[iarg].len - key.len - 1,
+                .data = (u_char *) eqptr + 1
+            };
+        } else {
+            key = params[iarg];
+        }
+
+        if (!ngx_strcmp_ntchar(&key, "name")) {
+            if (!val.len || ngx_strdup_ntchar(cf->pool, &mc->shm_name, (char *)val.data) == NGX_ERROR) {
+                return "incorrect value for \"name\" argument";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "size")) {
+            if (!val.len || (mc->shm_size = (size_t)ngx_parse_size(&val)) == (size_t)NGX_ERROR) {
+                return "incorrect value for \"size\" argument";
+            }
+        }
+    }
+
+    return NGX_CONF_OK;
 }
 
 static char *
@@ -984,7 +1121,7 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
     for (ngx_uint_t iarg = 1; iarg < nelts; iarg++) {
         ngx_str_t key = ngx_null_string;
         ngx_str_t val = ngx_null_string;
-        char     *eqptr = NULL;
+        char    *eqptr = NULL;
 
         if ((eqptr = strchr((char *)params[iarg].data, '='))) {
             key = (ngx_str_t) {
@@ -1159,6 +1296,18 @@ _hc_stream_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 }
 
 ngx_command_t ngx_healthcheck_conf_stream_directives[] = {
+    { ngx_string("health_check_report"),
+      NGX_STREAM_SRV_CONF | NGX_CONF_NOARGS,
+      _hc_stream_directive_health_check_report,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      0,
+      NULL },
+    { ngx_string("health_check_shm"),
+      NGX_STREAM_MAIN_CONF | NGX_CONF_1MORE,
+      _hc_stream_directive_health_check_shm,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      0,
+      NULL },
     { ngx_string("health_check"),
       NGX_STREAM_SRV_CONF | NGX_CONF_1MORE,
       _hc_stream_directive_health_check,
@@ -1179,6 +1328,6 @@ ngx_stream_module_t ngx_healthcheck_conf_stream = {
     _hc_stream_postconfiguration,   /* postconfiguration           */
     _hc_stream_create_main_conf,    /* create main configuration   */
     NULL,                           /* init main configuration     */
-    NULL,                           /* create server configuration */
-    NULL                            /* merge server configuration  */
+    _hc_stream_create_srv_conf,     /* create server configuration */
+    _hc_stream_merge_srv_conf       /* merge server configuration  */
 };

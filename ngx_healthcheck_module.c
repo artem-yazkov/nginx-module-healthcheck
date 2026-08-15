@@ -11,7 +11,7 @@ static void
 ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
 {
     ngx_hc_peer_ref_t ref = {0};
-    ref.interval = 5000;
+    ref.interval          = 5000;
     ngx_healthcheck_http_main_t *hmc = walk_ctx;
 
     ngx_rbtree_node_t *rbnode = hmc->upstreams_hcs.root == hmc->upstreams_hcs.sentinel ? NULL :
@@ -76,8 +76,8 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool, ngx_hc
     ngx_http_upstream_srv_conf_t *usc = value->upstream;
     ngx_array_t *healthchecks         = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, usc);
 
-    ngx_log_debug(NGX_LOG_EMERG, ngx_cycle->log, 0, "http on_healthcheck: \"%*s\", upstream: \"%V\" (%ui)",
-            len, buf, &usc->host, healthchecks->nelts);
+    ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, 0, "http on_healthcheck: \"%*s\", upstream: \"%V\" (%ui), value: %p",
+            len, buf, &usc->host, healthchecks->nelts, value);
 
     ngx_healthcheck_reqmng_request_t request = {
         .module_type = NGX_HTTP_MODULE,
@@ -131,7 +131,6 @@ ngx_http_healthcheck_exit_process(ngx_cycle_t *cycle)
         ngx_ssl_cleanup_ctx(&hmc->ssl);
     }
 }
-
 
 /* ==================== STREAM CONTEXT ==================== */
 
