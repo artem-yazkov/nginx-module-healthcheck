@@ -780,7 +780,7 @@ ngx_hc_reconcile(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
                                 (void) ngx_atomic_fetch_add(&value->refs, -1);
                             }
                         }
-                        /* else: live hung probe → leave pinned */
+                        /* else: live hung probe -> leave pinned */
                     }
 
                     /*
@@ -819,7 +819,7 @@ ngx_hc_reconcile(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
                     }
 
                     /* owner cleared (or never owned), refs == 0 and
-                     * past the creation grace → free now */
+                     * past the creation grace -> free now */
                     if (value) {
                         ngx_hc_timer_delete_locked(ctx->timers, pool, value);
                     }
@@ -853,7 +853,7 @@ ngx_hc_reconcile(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
                             break;
                         }
                     }
-                    /* else: live hung probe → leave owned, will stay pinned */
+                    /* else: live hung probe -> leave owned, will stay pinned */
                 }
 
                 pp = &node->next;
@@ -970,7 +970,7 @@ ngx_hc_check_timer_handler(ngx_event_t *ev)
     ngx_uint_t          due, limit, n = 0, i;
 
     if (run->zone == NULL || run->on_healthcheck == NULL) {
-        /* no probe callback → never claim, otherwise ownership/ref leak */
+        /* no probe callback -> never claim, otherwise ownership/ref leak */
         goto rearm;
     }
 
@@ -1107,7 +1107,7 @@ ngx_hc_reconcile_timer_handler(ngx_event_t *ev)
             ngx_shmtx_unlock(&ctx->hash->mutex);
             goto rearm;
         }
-        /* owner is dead, or claim is extremely old → steal */
+        /* owner is dead, or claim is extremely old -> steal */
     }
 
     ctx->reconcile_in_progress = 1;
@@ -1200,7 +1200,7 @@ ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
     }
 
     /*
-     * Zone already gone (or never fully initialised) → do not touch
+     * Zone already gone (or never fully initialised) -> do not touch
      * *value at all.  Note: this cannot protect against a dangling
      * ctx pointer; see the comment above.
      */
@@ -1210,7 +1210,7 @@ ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 
     now = ngx_current_msec;
 
-    /* lock order: hash → timers (consistent with all other multi-lock paths) */
+    /* lock order: hash -> timers (consistent with all other multi-lock paths) */
     ngx_shmtx_lock(&ctx->hash->mutex);
     ngx_shmtx_lock(&ctx->timers->mutex);
 
@@ -1239,7 +1239,7 @@ ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
         ngx_msec_t  interval = value->interval ? value->interval
                                                : NGX_HC_DEFAULT_INTERVAL;
         /*
-         * Spread subsequent checks (mean ≈ interval) to avoid
+         * Spread subsequent checks (mean = interval) to avoid
          * thundering-herd when many probes finish together.
          */
         value->next_check = now + (interval / 2)

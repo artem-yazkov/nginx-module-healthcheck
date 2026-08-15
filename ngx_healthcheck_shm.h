@@ -120,7 +120,7 @@ size_t           ngx_hc_shm_report(ngx_shm_zone_t *zone,
 /*
  * Insert or refresh a peer (e.g. after resolve).
  * On success increments peer->refs (atomic).  The returned pointer remains
- * valid until the matching ngx_hc_peer_release() call — same contract as
+ * valid until the matching ngx_hc_peer_release() call - same contract as
  * ngx_hc_lookup().
  */
 ngx_hc_peer_t  *ngx_hc_add_peer(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
@@ -169,7 +169,7 @@ ngx_str_t       *ngx_hc_peer_upstream_name(ngx_hc_peer_t *peer);
  * If the zone has already been destroyed/unmapped (reload that recreated
  * the zone, or process exit), this function becomes a no-op: it does not
  * touch the peer pointer at all.  Touching it would be a use-after-free.
- * Leaking the claim in this situation is harmless — the whole slab is
+ * Leaking the claim in this situation is harmless - the whole slab is
  * gone.
  */
 void             ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx,
@@ -188,7 +188,7 @@ void             ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx,
  * - If the worker is dead (ESRCH), ownership is force-cleared and the
  *   strong reference is dropped.  This recovers peers after a crash.
  * - If the worker is still alive, the peer stays owned and pinned
- *   (refs > 0).  No free is possible → zero use-after-free risk even
+ *   (refs > 0).  No free is possible -> zero use-after-free risk even
  *   for extremely long-running probes.
  *
  * Important safety properties (zero UAF while the zone lives):
@@ -207,7 +207,7 @@ void             ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx,
  * the ref count to zero while a live holder might still exist would
  * open a use-after-free window.  Callers are expected to keep pure
  * lookup refs short-lived; long-held pure refs from live processes are
- * considered misuse but will not cause UAF — only a temporary leak of
+ * considered misuse but will not cause UAF - only a temporary leak of
  * the peer structure.
  *
  * Zone-destruction safety:

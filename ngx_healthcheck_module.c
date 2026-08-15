@@ -151,7 +151,7 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 
         rc = ngx_healthcheck_reqmng_sent(&reqmng, &request);
         if (rc != NGX_OK) {
-            /* probe failed to start → still must drop the claim ref */
+            /* probe failed to start -> still must drop the claim ref */
             ngx_hc_check_finished(ctx, pool, value, 0);
         }
     }
