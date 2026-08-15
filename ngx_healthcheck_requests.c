@@ -38,6 +38,8 @@ struct ngx_healthcheck_reqmng_s {
     void                                 *u_data_ctx;
     void                                 *u_data_pool;
     void                                 *u_data;
+
+    unsigned                              finalized:1;  /* prevents double _req_finalize */
 };
 
 /* ================ UDP/TCP/TLS stream processor ================== */
@@ -54,6 +56,13 @@ static void      _req_on_write (ngx_event_t  *wev);
 static void      _req_on_read  (ngx_event_t  *rev);
 static ngx_int_t _req_rd_resize(reqmng_ctx_t *ctx);
 static void      _req_finalize (reqmng_ctx_t *ctx, ngx_int_t rc);
+
+/* Neutral empty handler - safe for both HTTP and stream builds. */
+static void
+_req_empty_handler(ngx_event_t *ev)
+{
+    (void) ev;
+}
 
 static ngx_int_t
 _req_start(ngx_healthcheck_reqmng_t *ctx)
@@ -118,7 +127,8 @@ _req_ssl_init(reqmng_ctx_t *ctx)
         if (SSL_set_tlsext_host_name(c->ssl->connection,
                                      (char *) ctx->conn_name.data) == 0) {
             ngx_ssl_error(NGX_LOG_ERR, ctx->log, 0,
-                          "_req_ssl_init:: SNI check on \"%V\" was failed", &ctx->conn_name.data);
+                          "_req_ssl_init:: SNI check on \"%V\" was failed",
+                          &ctx->conn_name);
             return NGX_ERROR;
         }
     }
@@ -130,7 +140,7 @@ _req_ssl_init(reqmng_ctx_t *ctx)
 
     } else if (rc != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
-                      "_req_ssl_init:: handshake failed with %V", ctx->conn_name.data);
+                      "_req_ssl_init:: handshake failed with %V", &ctx->conn_name);
         return NGX_ERROR;
     } else {
         _req_ssl_handshake_on_complete(c);
@@ -141,11 +151,16 @@ _req_ssl_init(reqmng_ctx_t *ctx)
 static void
 _req_ssl_handshake_on_complete(ngx_connection_t *c)
 {
-    reqmng_ctx_t *ctx = c->data;
+    reqmng_ctx_t *ctx;
 
-    if (!c->ssl->handshaked) {
+    if (c == NULL || c->data == NULL) {
+        return;
+    }
+    ctx = c->data;
+
+    if (!c->ssl || !c->ssl->handshaked) {
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
-                      "_req_ssl_handshake_on_complete:: failed with %V", ctx->conn_name);
+                      "_req_ssl_handshake_on_complete:: failed with %V", &ctx->conn_name);
         _req_finalize(ctx, NGX_ERROR);
         return;
     }
@@ -164,12 +179,19 @@ _req_ssl_handshake_on_complete(ngx_connection_t *c)
 static void
 _req_on_write(ngx_event_t  *wev)
 {
-    ngx_connection_t *c   = wev->data;
-    reqmng_ctx_t     *ctx = c->data;
+    ngx_connection_t *c;
+    reqmng_ctx_t     *ctx;
+    ssize_t           size, sent;
+
+    c = wev->data;
+    if (c == NULL || c->data == NULL) {
+        return;
+    }
+    ctx = c->data;
 
     if (wev->timedout) {
         ngx_log_debug(NGX_LOG_ERR, wev->log, NGX_ETIMEDOUT,
-                      "_req_on_write:: connect/send timeout to %V", ctx->conn_name);
+                      "_req_on_write:: connect/send timeout to %V", &ctx->conn_name);
         _req_finalize(ctx, NGX_ETIMEDOUT);
         return;
     }
@@ -186,8 +208,13 @@ _req_on_write(ngx_event_t  *wev)
         }
     }
 
-    ssize_t size = ctx->send_data->last - ctx->send_data->pos;
-    ssize_t sent = c->send(c, ctx->send_data->pos, size);
+    if (ctx->send_data == NULL) {
+        _req_finalize(ctx, NGX_ERROR);
+        return;
+    }
+
+    size = ctx->send_data->last - ctx->send_data->pos;
+    sent = c->send(c, ctx->send_data->pos, size);
 
     if (sent == NGX_ERROR) {
         _req_finalize(ctx, NGX_ERROR);
@@ -201,7 +228,7 @@ _req_on_write(ngx_event_t  *wev)
             if (wev->timer_set) {
                 ngx_del_timer(wev);
             }
-            wev->handler = ngx_http_empty_handler;
+            wev->handler = _req_empty_handler;
 
             ngx_add_timer(c->read, ctx->tmout_read);
 
@@ -224,13 +251,21 @@ _req_on_write(ngx_event_t  *wev)
 static void
 _req_on_read(ngx_event_t  *rev)
 {
-    ngx_connection_t  *c = rev->data;
-    reqmng_ctx_t      *ctx = c->data;
+    ngx_connection_t  *c;
+    reqmng_ctx_t      *ctx;
+    ssize_t            size, n;
+    size_t             len;
+
+    c = rev->data;
+    if (c == NULL || c->data == NULL) {
+        return;
+    }
+    ctx = c->data;
 
     if (rev->timedout) {
         if (!ctx->recv_data || ctx->recv_data->last == ctx->recv_data->end) {
             ngx_log_debug(NGX_LOG_ERR, rev->log, NGX_ETIMEDOUT,
-                          "_req_on_read:: read timeout from %V", ctx->conn.name);
+                          "_req_on_read:: read timeout from %V", &ctx->conn_name);
             _req_finalize(ctx, NGX_ETIMEDOUT);
         } else {
             _req_finalize(ctx, NGX_OK);
@@ -245,23 +280,25 @@ _req_on_read(ngx_event_t  *rev)
                 return;
             }
         }
-        ssize_t size = ctx->recv_data->end - ctx->recv_data->last;
-        ssize_t recv = c->recv(c, ctx->recv_data->last, size);
+        size = ctx->recv_data->end - ctx->recv_data->last;
+        n = c->recv(c, ctx->recv_data->last, size);
 
-        if (recv > 0) {
-            ctx->recv_data->last += recv;
+        if (n > 0) {
+            ctx->recv_data->last += n;
             continue;
         }
 
-        if (recv == NGX_AGAIN) {
+        if (n == NGX_AGAIN) {
             if (ngx_handle_read_event(rev, 0) != NGX_OK) {
                 _req_finalize(ctx, NGX_ERROR);
             }
             return;
         }
 
-        if (recv == 0) {
-            size_t len = (ctx->recv_data) ? (ctx->recv_data->last - ctx->recv_data->pos) : 0;
+        if (n == 0) {
+            len = (ctx->recv_data)
+                  ? (size_t) (ctx->recv_data->last - ctx->recv_data->pos)
+                  : 0;
             _req_finalize(ctx, len > 0 ? NGX_OK : NGX_ERROR);
             return;
         }
@@ -309,24 +346,65 @@ _req_rd_resize(reqmng_ctx_t *ctx)
 static void
 _req_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
 {
-    if (!ctx) {
+    ngx_pool_t        *pool;
+    ngx_connection_t  *c;
+
+    if (ctx == NULL || ctx->finalized) {
         return;
     }
+    ctx->finalized = 1;
+
     ctx->result = rc;
     if ((ctx->result == NGX_OK) &&
-        (!ctx->recv_data || (ctx->recv_data->last == ctx->recv_data->pos))) {
+        (!ctx->recv_data || (ctx->recv_data->last == ctx->recv_data->pos)))
+    {
         ctx->result = NGX_DECLINED;
     }
-    if (ctx->conn.connection) {
-        ngx_close_connection(ctx->conn.connection);
+
+    /*
+     * Disarm the connection before destroying the pool.
+     * A sibling event (posted read/write/timer) must not touch ctx after
+     * ngx_destroy_pool().  Setting c->data = NULL + empty handlers makes
+     * any late invocation a no-op.
+     */
+    c = ctx->conn.connection;
+    if (c) {
+        c->data = NULL;
+
+        if (c->read) {
+            c->read->handler = _req_empty_handler;
+            if (c->read->timer_set) {
+                ngx_del_timer(c->read);
+            }
+        }
+        if (c->write) {
+            c->write->handler = _req_empty_handler;
+            if (c->write->timer_set) {
+                ngx_del_timer(c->write);
+            }
+        }
+
+        ngx_close_connection(c);
         ctx->conn.connection = NULL;
     }
+
+    /*
+     * User / protocol completion callback must run while the pool
+     * (and therefore ctx / conn_name / buffers) is still alive.
+     */
     if (ctx->on_complete) {
         ctx->on_complete(ctx);
+        ctx->on_complete = NULL;
     }
-    if (ctx->pool) {
-        ngx_destroy_pool(ctx->pool);
+
+    pool = ctx->pool;
+    ctx->pool = NULL;
+
+    if (pool) {
+        /* destroys the temporary pool and the reqmng object itself */
+        ngx_destroy_pool(pool);
     }
+    /* ctx is invalid after this point */
 }
 
 /* ================ Common Management ================== */
@@ -821,123 +899,156 @@ _reqmng_grpc_on_complete(reqmng_ctx_t *ctx)
 }
 
 ngx_int_t
-ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng, ngx_healthcheck_reqmng_request_t *request)
+ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
+                            ngx_healthcheck_reqmng_request_t *request)
 {
-    *reqmng = ngx_pcalloc(request->cycle->pool, sizeof(ngx_healthcheck_reqmng_t));
-    if (! *reqmng) {
+    ngx_pool_t                 *pool;
+    ngx_healthcheck_reqmng_t   *ctx;
+    u_char                      buf[NGX_SOCKADDR_STRLEN];
+    ngx_uint_t                  len;
+    size_t                      send_size;
+
+    *reqmng = NULL;
+
+    /*
+     * Entire probe state (ctx + buffers + conn_name) lives in one temporary
+     * pool.  _req_finalize() destroys the pool and therefore the ctx itself -
+     * no leak into cycle->pool.
+     */
+    pool = ngx_create_pool(REQ_DATA_INIT_SIZE * 2, request->cycle->log);
+    if (pool == NULL) {
+        ngx_log_error(NGX_LOG_ERR, request->cycle->log, 0,
+                      "ngx_healthcheck_reqmng_sent: can't create connection memory pool");
+        return NGX_ERROR;
+    }
+
+    ctx = ngx_pcalloc(pool, sizeof(ngx_healthcheck_reqmng_t));
+    if (ctx == NULL) {
+        ngx_destroy_pool(pool);
         ngx_log_error(NGX_LOG_EMERG, request->cycle->log, 0,
                       "ngx_healthcheck_reqmng_sent: ngx_pcalloc allocation failed");
         return NGX_ERROR;
     }
-    **reqmng = (ngx_healthcheck_reqmng_t) {
-        .module_type   = request->module_type,
-        .log           = request->cycle->log,
-        .ssl           = request->ssl,
-        .tmout_conn    = 1000,
-        .tmout_write   = 200,
-        .tmout_read    = 200,
-        .u_on_complete = request->on_complete,
 
-        .u_data_ctx    = request->u_data_ctx,
-        .u_data_pool   = request->u_data_pool,
-        .u_data        = request->u_data,
-    };
+    *reqmng = ctx;
 
-    if (((*reqmng)->pool = ngx_create_pool(REQ_DATA_INIT_SIZE * 2, (*reqmng)->log)) == NULL) {
-        ngx_log_error(NGX_LOG_ERR, (*reqmng)->log, 0,
-                      "ngx_healthcheck_reqmng_sent: can't create connection memory pool");
-        _req_finalize((*reqmng), NGX_ERROR);
-        return NGX_ERROR;
-    }
-    ngx_memcpy(&(*reqmng)->sockaddr, request->sockaddr, request->socklen);
-    (*reqmng)->socklen = request->socklen;
+    ctx->pool          = pool;
+    ctx->module_type   = request->module_type;
+    ctx->log           = request->cycle->log;
+    ctx->ssl           = request->ssl;
+    ctx->tmout_conn    = 1000;
+    ctx->tmout_write   = 200;
+    ctx->tmout_read    = 200;
+    ctx->u_on_complete = request->on_complete;
+    ctx->u_data_ctx    = request->u_data_ctx;
+    ctx->u_data_pool   = request->u_data_pool;
+    ctx->u_data        = request->u_data;
+    ctx->finalized     = 0;
 
-    u_char      buf[NGX_SOCKADDR_STRLEN];
-    ngx_uint_t  len = ngx_sock_ntop((struct sockaddr *) &(*reqmng)->sockaddr,
-                                    (*reqmng)->socklen,
-                                    buf, sizeof(buf), 1);
+    ngx_memcpy(&ctx->sockaddr, request->sockaddr, request->socklen);
+    ctx->socklen = request->socklen;
+
+    len = ngx_sock_ntop((struct sockaddr *) &ctx->sockaddr, ctx->socklen,
+                        buf, sizeof(buf), 1);
     if (len) {
-        (*reqmng)->conn_name.data = ngx_pnalloc((*reqmng)->pool, len);
-        ngx_memcpy((*reqmng)->conn_name.data, buf, len);
-        (*reqmng)->conn_name.len = len;
+        ctx->conn_name.data = ngx_pnalloc(pool, len);
+        if (ctx->conn_name.data == NULL) {
+            goto failed;
+        }
+        ngx_memcpy(ctx->conn_name.data, buf, len);
+        ctx->conn_name.len = len;
     }
 
-    if ((*reqmng)->module_type == NGX_HTTP_MODULE) {
-        (*reqmng)->proto_type = request->hc_http->type;
-        (*reqmng)->hc_http    = request->hc_http;
+    if (ctx->module_type == NGX_HTTP_MODULE) {
+        if (request->hc_http == NULL) {
+            goto failed;
+        }
+        ctx->proto_type = request->hc_http->type;
+        ctx->hc_http    = request->hc_http;
 
-    } else if ((*reqmng)->module_type == NGX_STREAM_MODULE) {
-        (*reqmng)->proto_type = request->hc_stream->type;
-        (*reqmng)->hc_stream  = request->hc_stream;
+    } else if (ctx->module_type == NGX_STREAM_MODULE) {
+        if (request->hc_stream == NULL) {
+            goto failed;
+        }
+        ctx->proto_type = request->hc_stream->type;
+        ctx->hc_stream  = request->hc_stream;
 
     } else {
-        _req_finalize((*reqmng), NGX_ERROR);
-        return NGX_ERROR;
+        goto failed;
     }
 
-    switch ((*reqmng)->proto_type) {
-        case NGX_HEALTHCHECK_PROTO_UDP:
-            if (!((*reqmng)->module_type == NGX_STREAM_MODULE && (*reqmng)->hc_stream)) {
-                _req_finalize((*reqmng), NGX_ERROR);
-            }
-            (*reqmng)->ssl = NULL;
-            (*reqmng)->req_generator = _reqmng_udp_generate;
-            (*reqmng)->on_complete   = _reqmng_udp_on_complete;
-            break;
-        case NGX_HEALTHCHECK_PROTO_TCP:
-        case NGX_HEALTHCHECK_PROTO_TLS:
-            if (!((*reqmng)->module_type == NGX_STREAM_MODULE && (*reqmng)->hc_stream)) {
-                _req_finalize((*reqmng), NGX_ERROR);
-            }
-            (*reqmng)->ssl = (*reqmng)->proto_type == NGX_HEALTHCHECK_PROTO_TCP ? NULL : (*reqmng)->ssl;
-            (*reqmng)->proto_type = NGX_HEALTHCHECK_PROTO_TCP;
-            (*reqmng)->req_generator = _reqmng_tcp_generate;
-            (*reqmng)->on_complete   = _reqmng_tcp_on_complete;
-            break;
-        case NGX_HEALTHCHECK_PROTO_HTTP:
-        case NGX_HEALTHCHECK_PROTO_HTTPS:
-            if (!((*reqmng)->module_type == NGX_HTTP_MODULE && (*reqmng)->hc_http)) {
-                _req_finalize((*reqmng), NGX_ERROR);
-            }
-            (*reqmng)->ssl = (*reqmng)->proto_type == NGX_HEALTHCHECK_PROTO_HTTP ? NULL : (*reqmng)->ssl;
-            (*reqmng)->proto_type = NGX_HEALTHCHECK_PROTO_HTTP;
-            (*reqmng)->req_generator = _reqmng_http_generate;
-            (*reqmng)->on_complete   = _reqmng_http_on_complete;
-            break;
-        case NGX_HEALTHCHECK_PROTO_GRPC:
-        case NGX_HEALTHCHECK_PROTO_GRPCS:
-            if (!((*reqmng)->module_type == NGX_HTTP_MODULE && (*reqmng)->hc_http)) {
-                _req_finalize((*reqmng), NGX_ERROR);
-            }
-            (*reqmng)->ssl = (*reqmng)->proto_type == NGX_HEALTHCHECK_PROTO_GRPC ? NULL : (*reqmng)->ssl;
-            (*reqmng)->proto_type = NGX_HEALTHCHECK_PROTO_GRPC;
-            (*reqmng)->req_generator = _reqmng_grpc_generate;
-            (*reqmng)->on_complete   = _reqmng_grpc_on_complete;
-            break;
-        default:
-            ngx_log_error(NGX_LOG_ERR, (*reqmng)->log, 0,
-                          "ngx_healthcheck_reqmng_sent: unexpected protocol type");
-            _req_finalize((*reqmng), NGX_ERROR);
-            return NGX_ERROR;
+    switch (ctx->proto_type) {
+    case NGX_HEALTHCHECK_PROTO_UDP:
+        if (!(ctx->module_type == NGX_STREAM_MODULE && ctx->hc_stream)) {
+            goto failed;
+        }
+        ctx->ssl           = NULL;
+        ctx->req_generator = _reqmng_udp_generate;
+        ctx->on_complete   = _reqmng_udp_on_complete;
+        break;
+
+    case NGX_HEALTHCHECK_PROTO_TCP:
+    case NGX_HEALTHCHECK_PROTO_TLS:
+        if (!(ctx->module_type == NGX_STREAM_MODULE && ctx->hc_stream)) {
+            goto failed;
+        }
+        ctx->ssl = (ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP) ? NULL : ctx->ssl;
+        ctx->proto_type    = NGX_HEALTHCHECK_PROTO_TCP;
+        ctx->req_generator = _reqmng_tcp_generate;
+        ctx->on_complete   = _reqmng_tcp_on_complete;
+        break;
+
+    case NGX_HEALTHCHECK_PROTO_HTTP:
+    case NGX_HEALTHCHECK_PROTO_HTTPS:
+        if (!(ctx->module_type == NGX_HTTP_MODULE && ctx->hc_http)) {
+            goto failed;
+        }
+        ctx->ssl = (ctx->proto_type == NGX_HEALTHCHECK_PROTO_HTTP) ? NULL : ctx->ssl;
+        ctx->proto_type    = NGX_HEALTHCHECK_PROTO_HTTP;
+        ctx->req_generator = _reqmng_http_generate;
+        ctx->on_complete   = _reqmng_http_on_complete;
+        break;
+
+    case NGX_HEALTHCHECK_PROTO_GRPC:
+    case NGX_HEALTHCHECK_PROTO_GRPCS:
+        if (!(ctx->module_type == NGX_HTTP_MODULE && ctx->hc_http)) {
+            goto failed;
+        }
+        ctx->ssl = (ctx->proto_type == NGX_HEALTHCHECK_PROTO_GRPC) ? NULL : ctx->ssl;
+        ctx->proto_type    = NGX_HEALTHCHECK_PROTO_GRPC;
+        ctx->req_generator = _reqmng_grpc_generate;
+        ctx->on_complete   = _reqmng_grpc_on_complete;
+        break;
+
+    default:
+        ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                      "ngx_healthcheck_reqmng_sent: unexpected protocol type");
+        goto failed;
     }
 
-    size_t send_size = (*reqmng)->req_generator((*reqmng), NULL, 0);
-    if (!send_size) {
-        ngx_log_error(NGX_LOG_ERR, (*reqmng)->log, 0, "ngx_healthcheck_reqmng_sent: can't generate request");
-        _req_finalize((*reqmng), NGX_ERROR);
-        return NGX_ERROR;
+    send_size = ctx->req_generator(ctx, NULL, 0);
+    if (send_size == 0) {
+        ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                      "ngx_healthcheck_reqmng_sent: can't generate request");
+        goto failed;
     }
-    if (((*reqmng)->send_data = ngx_create_temp_buf((*reqmng)->pool, send_size)) == NULL) {
-        ngx_log_error(NGX_LOG_ERR, (*reqmng)->log, 0,
+
+    ctx->send_data = ngx_create_temp_buf(pool, send_size);
+    if (ctx->send_data == NULL) {
+        ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
                       "ngx_healthcheck_reqmng_sent: can't create temporary buffer");
-        _req_finalize((*reqmng), NGX_ERROR);
-        return NGX_ERROR;
+        goto failed;
     }
-    (*reqmng)->send_data->last = (*reqmng)->send_data->pos +
-                                 (*reqmng)->req_generator((*reqmng), (*reqmng)->send_data->pos, send_size);
+    ctx->send_data->last = ctx->send_data->pos
+                         + ctx->req_generator(ctx, ctx->send_data->pos, send_size);
 
-    _req_start((*reqmng));
+    _req_start(ctx);
 
     return NGX_OK;
+
+failed:
+    _req_finalize(ctx, NGX_ERROR);
+    *reqmng = NULL;   /* ctx was destroyed with the pool */
+    return NGX_ERROR;
 }
 
