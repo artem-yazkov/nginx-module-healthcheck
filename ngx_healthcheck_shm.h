@@ -136,6 +136,14 @@ void             ngx_hc_peer_release(ngx_hc_shm_ctx_t *ctx,
                                      ngx_hc_peer_t    *peer);
 
 /*
+ * Return the upstream name that was used as the hash key for this peer
+ * (points into slab memory owned by the hash node).  Valid only while
+ * the peer object itself is alive (i.e. while the caller holds a ref
+ * or the peer is otherwise protected).  Returns NULL on invalid peer.
+ */
+ngx_str_t       *ngx_hc_peer_upstream_name(ngx_hc_peer_t *peer);
+
+/*
  * Called when an async probe finishes (ok != 0 means success).
  * Must be called for every peer that was successfully claimed, even if
  * the probe failed to start.  This drops the strong reference taken by

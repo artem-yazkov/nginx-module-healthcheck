@@ -120,6 +120,44 @@ ngx_healthcheck_uphc_lookup(ngx_rbtree_t *tree, void *upstream)
 }
 
 
+ngx_array_t *
+ngx_healthcheck_uphc_lookup_by_name(ngx_rbtree_t *tree, ngx_str_t *name,
+                                    ngx_uint_t is_http)
+{
+    ngx_rbtree_node_t                  *node, *sentinel;
+    ngx_healthcheck_upstream_rbnode_t  *item;
+    ngx_str_t                          *host;
+
+    if (tree == NULL || name == NULL || name->len == 0) {
+        return NULL;
+    }
+
+    sentinel = tree->sentinel;
+    if (tree->root == sentinel) {
+        return NULL;
+    }
+
+    for (node = ngx_rbtree_min(tree->root, sentinel);
+         node;
+         node = ngx_rbtree_next(tree, node))
+    {
+        item = (ngx_healthcheck_upstream_rbnode_t *) node;
+
+        if (is_http) {
+            host = &((ngx_http_upstream_srv_conf_t *) item->node.key)->host;
+        } else {
+            host = &((ngx_stream_upstream_srv_conf_t *) item->node.key)->host;
+        }
+
+        if (ngx_healthcheck_strcasecmp_str(host, name) == 0) {
+            return &item->hcs;
+        }
+    }
+
+    return NULL;
+}
+
+
 /* =================================================================== */
 /* ==================== HTTP MODULE CONFIGURATION ==================== */
 /* =================================================================== */
@@ -213,6 +251,7 @@ _hc_http_add_peer(
         ngx_conf_t *cf, ngx_http_upstream_srv_conf_t *us, ngx_http_upstream_rr_peer_t *peer)
 {
     ngx_healthcheck_http_main_t *hmc = ngx_http_conf_get_module_main_conf(cf, ngx_http_healthcheck_module);
+    ngx_hc_peer_t               *hc_peer;
 
     if (!ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, us)) {
         return;
@@ -227,7 +266,12 @@ _hc_http_add_peer(
             .socklen  =  peer->socklen,
             .upstream = us
         };
-        ngx_hc_add_peer(ctx, pool, &ref);
+        /* add_peer takes a strong ref; we only need the side-effect of
+         * registration / generation refresh, so release immediately. */
+        hc_peer = ngx_hc_add_peer(ctx, pool, &ref);
+        if (hc_peer) {
+            ngx_hc_peer_release(ctx, hc_peer);
+        }
     }
 }
 
@@ -236,16 +280,20 @@ _hc_http_is_peer_down(
         ngx_http_upstream_rr_peers_t *peers, ngx_http_upstream_rr_peer_t *peer)
 {
     ngx_healthcheck_http_main_t *hmc = ngx_http_cycle_get_module_main_conf(ngx_cycle, ngx_http_healthcheck_module);
+    ngx_uint_t                   down = 0;
 
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
-        ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name, (struct sockaddr *)peer->sockaddr, peer->socklen);
+        ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name,
+                                                  (struct sockaddr *) peer->sockaddr,
+                                                  peer->socklen);
 
-        if (hc_peer && hc_peer->down) {
-            return 1;
+        if (hc_peer) {
+            down = hc_peer->down ? 1 : 0;
+            ngx_hc_peer_release(ctx, hc_peer);
         }
     }
-    return 0;
+    return down;
 }
 
 
@@ -320,18 +368,25 @@ _hc_http_postconfiguration(ngx_conf_t *cf)
     ngx_http_healthcheck_add_peer     = _hc_http_add_peer;
     ngx_http_healthcheck_is_peer_down = _hc_http_is_peer_down;
 
-    ngx_shm_zone_t *shm = ngx_shared_memory_add(
-            cf,
-           &(ngx_str_t) ngx_string("http_healthcheck_zone"),
-           (1024 * 1024) + ngx_http_generation * ngx_pagesize,
-            &ngx_http_healthcheck_module);
-    if (!shm) {
-        ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "postconfiguration:: can't create SHM Zone");
-        return NGX_ERROR;
+    {
+        ngx_str_t  zname = hmc->shm_name.len
+                           ? hmc->shm_name
+                           : (ngx_str_t) ngx_string("http_healthcheck_zone");
+        size_t     zsize = hmc->shm_size
+                           ? hmc->shm_size
+                           : ((size_t) 1024 * 1024 + ngx_http_generation * ngx_pagesize);
+
+        ngx_shm_zone_t *shm = ngx_shared_memory_add(cf, &zname, zsize,
+                                                     &ngx_http_healthcheck_module);
+        if (!shm) {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                          "postconfiguration:: can't create SHM Zone \"%V\"", &zname);
+            return NGX_ERROR;
+        }
+        shm->init = ngx_hc_init_zone;
+        shm->data = NULL;
+        hmc->shm  = shm;
     }
-    shm->init = ngx_hc_init_zone;
-    shm->data = NULL;
-    hmc->shm  = shm;
     ngx_http_generation++;
 
     return NGX_OK;
@@ -882,6 +937,7 @@ _hc_stream_add_peer(
         ngx_conf_t *cf, ngx_stream_upstream_srv_conf_t *us, ngx_stream_upstream_rr_peer_t *peer)
 {
     ngx_healthcheck_stream_main_t *hmc = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_healthcheck_module);
+    ngx_hc_peer_t                 *hc_peer;
 
     if (!ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, us)) {
         return;
@@ -896,7 +952,11 @@ _hc_stream_add_peer(
             .socklen  =  peer->socklen,
             .upstream = us
         };
-        ngx_hc_add_peer(ctx, pool, &ref);
+        /* add_peer takes a strong ref; release immediately after registration. */
+        hc_peer = ngx_hc_add_peer(ctx, pool, &ref);
+        if (hc_peer) {
+            ngx_hc_peer_release(ctx, hc_peer);
+        }
     }
 }
 
@@ -907,15 +967,19 @@ _hc_stream_is_peer_down(
 {
     ngx_healthcheck_stream_main_t *hmc =
             ngx_stream_cycle_get_module_main_conf(ngx_cycle, ngx_stream_healthcheck_module);
+    ngx_uint_t                     down = 0;
 
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
-        ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name, (struct sockaddr *) peer->sockaddr, peer->socklen);
-        if (hc_peer && hc_peer->down) {
-            return 1;
+        ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name,
+                                                  (struct sockaddr *) peer->sockaddr,
+                                                  peer->socklen);
+        if (hc_peer) {
+            down = hc_peer->down ? 1 : 0;
+            ngx_hc_peer_release(ctx, hc_peer);
         }
     }
-    return 0;
+    return down;
 }
 
 static ngx_int_t
@@ -969,18 +1033,25 @@ _hc_stream_postconfiguration(ngx_conf_t *cf)
     ngx_stream_healthcheck_add_peer     = _hc_stream_add_peer;
     ngx_stream_healthcheck_is_peer_down = _hc_stream_is_peer_down;
 
-    ngx_shm_zone_t *shm = ngx_shared_memory_add(
-            cf,
-           &(ngx_str_t) ngx_string("stream_healthcheck_zone"),
-           (1024 * 1024) + ngx_stream_generation * ngx_pagesize,
-            &ngx_stream_healthcheck_module);
-    if (!shm) {
-        ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "postconfiguration:: can't create SHM Zone");
-        return NGX_ERROR;
+    {
+        ngx_str_t  zname = hmc->shm_name.len
+                           ? hmc->shm_name
+                           : (ngx_str_t) ngx_string("stream_healthcheck_zone");
+        size_t     zsize = hmc->shm_size
+                           ? hmc->shm_size
+                           : ((size_t) 1024 * 1024 + ngx_stream_generation * ngx_pagesize);
+
+        ngx_shm_zone_t *shm = ngx_shared_memory_add(cf, &zname, zsize,
+                                                     &ngx_stream_healthcheck_module);
+        if (!shm) {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                          "postconfiguration:: can't create SHM Zone \"%V\"", &zname);
+            return NGX_ERROR;
+        }
+        shm->init = ngx_hc_init_zone;
+        shm->data = NULL;
+        hmc->shm  = shm;
     }
-    shm->init = ngx_hc_init_zone;
-    shm->data = NULL;
-    hmc->shm  = shm;
     ngx_stream_generation++;
 
     return NGX_OK;

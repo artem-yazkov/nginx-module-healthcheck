@@ -144,4 +144,15 @@ ngx_healthcheck_uphc_insert(ngx_pool_t *pool, ngx_rbtree_t *tree, void *upstream
 ngx_array_t *
 ngx_healthcheck_uphc_lookup(ngx_rbtree_t *tree, void *upstream);
 
+/*
+ * Lookup HCs by upstream host name (process-local tree).
+ * Used from on_healthcheck where the SHM peer has no valid upstream
+ * pointer (process-local pointers must not be stored in SHM).
+ * is_http != 0 → treat keys as ngx_http_upstream_srv_conf_t*,
+ * otherwise as ngx_stream_upstream_srv_conf_t*.
+ */
+ngx_array_t *
+ngx_healthcheck_uphc_lookup_by_name(ngx_rbtree_t *tree, ngx_str_t *name,
+                                    ngx_uint_t is_http);
+
 #endif

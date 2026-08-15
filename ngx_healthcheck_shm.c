@@ -394,6 +394,25 @@ ngx_hc_peer_release(ngx_hc_shm_ctx_t *ctx, ngx_hc_peer_t *peer)
     ngx_shmtx_unlock(&ctx->hash->mutex);
 }
 
+
+/*
+ * Return pointer to the upstream name stored in the hash node that owns
+ * this peer.  The string lives in the slab and remains valid as long as
+ * the peer object itself is not freed.
+ */
+ngx_str_t *
+ngx_hc_peer_upstream_name(ngx_hc_peer_t *peer)
+{
+    ngx_hc_hash_node_t  *node;
+
+    if (peer == NULL || peer->hash_node == NULL) {
+        return NULL;
+    }
+
+    node = (ngx_hc_hash_node_t *) peer->hash_node;
+    return &node->upstream;
+}
+
 /* ================================================================== */
 /*  Timer tree                                                        */
 /* ================================================================== */
