@@ -57,6 +57,13 @@ typedef struct ngx_hc_peer_s {
     struct sockaddr_storage  sockaddr;
     socklen_t                socklen;
 
+    /*
+     * Do NOT store process-local configuration pointers here.
+     * They become dangling after nginx -s reload (config is process-private).
+     * The field is kept for ABI stability but is always NULL.
+     * Probe implementations must obtain any needed upstream context
+     * via other means (name lookup, private module data, etc.).
+     */
     void                    *upstream;
 } ngx_hc_peer_t;
 
@@ -97,6 +104,18 @@ ngx_int_t        ngx_hc_init_zone(ngx_shm_zone_t *zone, void *data);
 
 /* arm check + reconcile timers for this run (call once per worker). */
 void             ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run);
+
+/*
+ * Format a human-readable status report of the healthcheck shared zone
+ * into buf.  Returns the number of bytes written (not counting the
+ * terminating NUL).  Always NUL-terminates when size > 0.
+ * Returns 0 if the zone is unavailable or size is 0.
+ *
+ * Snapshot is taken under the hash mutex; output may be truncated if
+ * the buffer is too small (a trailing note is written when possible).
+ */
+size_t           ngx_hc_shm_report(ngx_shm_zone_t *zone,
+                                   u_char *buf, size_t size);
 
 /*
  * Insert or refresh a peer (e.g. after resolve).

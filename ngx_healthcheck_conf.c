@@ -411,6 +411,32 @@ _hc_http_create_main_conf(ngx_conf_t *cf)
     return mc;
 }
 
+static void *
+_hc_http_create_loc_conf(ngx_conf_t *cf)
+{
+    ngx_healthcheck_http_loc_t *lc;
+
+    lc = ngx_pcalloc(cf->pool, sizeof(ngx_healthcheck_http_loc_t));
+    if (lc == NULL) {
+        return NULL;
+    }
+
+    lc->fl_report = NGX_CONF_UNSET;
+
+    return lc;
+}
+
+static char *
+_hc_http_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
+{
+    ngx_healthcheck_http_loc_t *prev = parent;
+    ngx_healthcheck_http_loc_t *conf = child;
+
+    ngx_conf_merge_value(conf->fl_report, prev->fl_report, 0);
+
+    return NGX_CONF_OK;
+}
+
 /*
  *  HTTP directive handlers
  */
@@ -418,11 +444,11 @@ _hc_http_create_main_conf(ngx_conf_t *cf)
 static char *
 _hc_http_directive_health_check_report(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
-    //ngx_healthcheck_http_srv_t *sc = conf;
-    //ngx_http_core_srv_conf_t  *csc = ngx_stream_conf_get_module_srv_conf(cf, ngx_stream_core_module);
+    ngx_healthcheck_http_loc_t *lc = conf;
+    ngx_http_core_loc_conf_t  *clc = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
 
-    //sc->fl_report = 1;
-    //csc->handler = ngx_stream_shm_report;
+    lc->fl_report = 1;
+    clc->handler  = ngx_http_shm_report;
 
     return NGX_CONF_OK;
 }
@@ -824,9 +850,9 @@ _hc_http_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 ngx_command_t ngx_healthcheck_conf_http_directives[] = {
     { ngx_string("health_check_report"),
-      NGX_HTTP_LOC_CONF | NGX_CONF_FLAG,
+      NGX_HTTP_LOC_CONF | NGX_CONF_NOARGS,
       _hc_http_directive_health_check_report,
-      NGX_HTTP_MAIN_CONF_OFFSET,
+      NGX_HTTP_LOC_CONF_OFFSET,
       0,
       NULL },
     { ngx_string("health_check_shm"),
@@ -857,8 +883,8 @@ ngx_http_module_t ngx_healthcheck_conf_http = {
     NULL,                           /* init main configuration       */
     NULL,                           /* create server configuration   */
     NULL,                           /* merge server configuration    */
-    NULL,                           /* create location configuration */
-    NULL                            /* merge location configuration  */
+    _hc_http_create_loc_conf,       /* create location configuration */
+    _hc_http_merge_loc_conf         /* merge location configuration  */
 };
 
 
@@ -1370,7 +1396,7 @@ ngx_command_t ngx_healthcheck_conf_stream_directives[] = {
     { ngx_string("health_check_report"),
       NGX_STREAM_SRV_CONF | NGX_CONF_NOARGS,
       _hc_stream_directive_health_check_report,
-      NGX_HTTP_MAIN_CONF_OFFSET,
+      NGX_HTTP_SRV_CONF_OFFSET,
       0,
       NULL },
     { ngx_string("health_check_shm"),

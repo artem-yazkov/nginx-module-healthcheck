@@ -648,7 +648,7 @@ ngx_hc_mark_peer_cb(ngx_hc_peer_ref_t *peer_ref, void *data)
 
     value->generation = mc->gen;
     value->stale_detected = 0;  /* no longer stale */
-    /* deliberately NOT storing peer_ref->upstream — process-local pointer
+    /* deliberately NOT storing peer_ref->upstream - process-local pointer
      * would dangle after reload. See comment on ngx_hc_peer_t.upstream. */
 
     interval = peer_ref->interval ? peer_ref->interval
@@ -890,7 +890,7 @@ ngx_hc_reconcile(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 /*
  * Explicit peer registration (resolve / add_peer hooks).
  * On success takes a strong ref (refs++); caller must call
- * ngx_hc_peer_release() — same contract as ngx_hc_lookup().
+ * ngx_hc_peer_release() - same contract as ngx_hc_lookup().
  */
 ngx_hc_peer_t *
 ngx_hc_add_peer(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
@@ -1178,7 +1178,7 @@ ngx_hc_peer_apply_result(ngx_hc_peer_t *value, ngx_int_t ok, ngx_msec_t now)
  *
  * Locks both hash and timers (hash first).
  *
- * IMPORTANT — zone destruction safety:
+ * IMPORTANT - zone destruction safety:
  * If the shared zone has already been destroyed/unmapped (reload that
  * recreated the zone, or process shutdown), the peer/ctx pointers may
  * point into unmapped memory.  Any access would be a use-after-free.
@@ -1218,7 +1218,7 @@ ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
      * Only the worker that successfully claimed the peer may finish it.
      * If ownership was already cleared (force-recovery of a dead worker,
      * or a duplicate/erroneous call) we must not touch counters, refs
-     * or the timer tree — doing so would under-count refs or corrupt
+     * or the timer tree - doing so would under-count refs or corrupt
      * state belonging to a different claim.
      */
     if (value->owner != ngx_pid) {
@@ -1338,4 +1338,160 @@ ngx_hc_init_zone(ngx_shm_zone_t *shm_zone, void *data)
                   "hc: zone \"%V\" ready buckets=%ui",
                   &shm_zone->shm.name, buckets);
     return NGX_OK;
+}
+
+
+/* ================================================================== */
+/*  Status report                                                     */
+/* ================================================================== */
+
+/*
+ * Approximate per-peer footprint used for "used/free" estimates.
+ * Matches the cost model in ngx_hc_hash_calc_buckets().
+ */
+#define NGX_HC_REPORT_PER_PEER  \
+    (sizeof(ngx_hc_hash_node_t) + sizeof(ngx_hc_peer_t)  \
+     + sizeof(ngx_hc_timer_node_t) + 64)
+
+size_t
+ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size)
+{
+    u_char            *p, *last;
+    ngx_uint_t         i, peers, buckets;
+    ngx_atomic_int_t   peer_count;
+    size_t             total, used, free_est, header;
+    ngx_hc_shm_ctx_t  *ctx;
+    ngx_hc_hash_t     *h;
+    ngx_hc_hash_node_t *node;
+    ngx_hc_peer_t     *peer;
+    u_char             addr[NGX_SOCKADDR_STRLEN];
+    size_t             addr_len;
+    ngx_pid_t          owner;
+    ngx_atomic_int_t   down, refs;
+
+    if (zone == NULL || buf == NULL || size == 0) {
+        return 0;
+    }
+
+    p = buf;
+    last = buf + size;
+
+    ctx = zone->data;
+    if (ctx == NULL || ctx->hash == NULL) {
+        p = ngx_slprintf(p, last,
+                         "healthcheck shm: zone not initialised\n");
+        goto done;
+    }
+
+    h = ctx->hash;
+    total = zone->shm.size;
+    buckets = h->size;
+    peer_count = ctx->peer_count;   /* atomic read, approximate */
+
+    header = sizeof(ngx_hc_shm_ctx_t) + sizeof(ngx_hc_hash_t)
+           + sizeof(ngx_hc_timer_tree_t)
+           + buckets * sizeof(ngx_hc_hash_node_t *);
+    used = header + (size_t) peer_count * NGX_HC_REPORT_PER_PEER;
+    if (used > total) {
+        used = total;
+    }
+    free_est = total - used;
+
+    /* rough upper bound on peers that still fit into the zone */
+    {
+        size_t  max_peers = peer_count
+                          + free_est / NGX_HC_REPORT_PER_PEER;
+        if (max_peers < (size_t) peer_count) {
+            max_peers = (size_t) peer_count;
+        }
+
+        p = ngx_slprintf(p, last,
+                         "healthcheck shared memory zone \"%V\"\n"
+                         "  size:      %uz bytes\n"
+                         "  used(est): %uz bytes\n"
+                         "  free(est): %uz bytes\n"
+                         "  peers:     %A / ~%uz  (hash buckets: %ui)\n"
+                         "  generation:%A\n"
+                         "\n"
+                         "peers:\n",
+                         &zone->shm.name,
+                         total, used, free_est,
+                         peer_count, max_peers, buckets,
+                         ctx->generation);
+    }
+
+    if (p >= last) {
+        goto done;
+    }
+
+    peers = 0;
+
+    ngx_shmtx_lock(&h->mutex);
+
+    for (i = 0; i < h->size; i++) {
+        for (node = h->buckets[i]; node; node = node->next) {
+            peer = node->peer;
+            if (peer == NULL) {
+                continue;
+            }
+
+            peers++;
+
+            addr_len = ngx_sock_ntop((struct sockaddr *) &node->sockaddr,
+                                     node->socklen, addr,
+                                     NGX_SOCKADDR_STRLEN, 1);
+
+            owner = peer->owner;
+            down  = peer->down;
+            refs  = peer->refs;
+
+            if (owner != NGX_INVALID_PID) {
+                p = ngx_slprintf(p, last,
+                                 "  %*s  upstream=%V  "
+                                 "status=checking(worker %P)  "
+                                 "down=%A  refs=%A\n",
+                                 (int) addr_len, addr,
+                                 &node->upstream,
+                                 owner, down, refs);
+            } else {
+                p = ngx_slprintf(p, last,
+                                 "  %*s  upstream=%V  "
+                                 "status=free  "
+                                 "down=%A  refs=%A\n",
+                                 (int) addr_len, addr,
+                                 &node->upstream,
+                                 down, refs);
+            }
+
+            if (p >= last) {
+                /* buffer full - stop walking under lock */
+                ngx_shmtx_unlock(&h->mutex);
+                goto truncated;
+            }
+        }
+    }
+
+    ngx_shmtx_unlock(&h->mutex);
+
+    if (peers == 0 && p < last) {
+        p = ngx_slprintf(p, last, "  (none)\n");
+    }
+
+    goto done;
+
+truncated:
+    if (size > 20) {
+        /* overwrite the tail with a truncation marker */
+        p = ngx_slprintf(last - 18, last, "\n... truncated\n");
+    }
+
+done:
+    if (size > 0) {
+        if (p >= last) {
+            p = last - 1;
+        }
+        *p = '\0';
+    }
+
+    return (size_t) (p - buf);
 }

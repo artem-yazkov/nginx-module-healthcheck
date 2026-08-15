@@ -74,6 +74,10 @@ typedef struct ngx_healthcheck_http_hc_s {
     ngx_http_core_loc_conf_t     *clc;
 } ngx_healthcheck_http_hc_t;
 
+typedef struct ngx_healthcheck_http_loc_s {
+    ngx_flag_t fl_report;
+} ngx_healthcheck_http_loc_t;
+
 typedef struct ngx_healthcheck_http_main_s {
     ngx_array_t       healthchecks;
     ngx_array_t       matches;
