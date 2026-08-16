@@ -1,0 +1,377 @@
+# Пользовательская документация: ngx_healthcheck
+
+Модуль **ngx_healthcheck** (состоит из `ngx_http_healthcheck_module` и `ngx_stream_healthcheck_module`) реализует активные проверки здоровья (active health checks) для upstream-серверов в nginx (HTTP и STREAM).
+
+Состояние peer’ов хранится в разделяемой памяти (SHM-zone), что позволяет всем worker-процессам видеть единый статус (up/down) и корректно учитывать consecutive fails/passes.
+
+---
+
+## Возможности модуля
+
+- **Активные проверки здоровья** для peer’ов upstream’ов:
+
+  - HTTP-контекст: протоколы `http`, `https`, `grpc`, `grpcs`
+  - STREAM-контекст: протоколы `tcp`, `tls`, `udp`
+
+- **Общая SHM-зона** на контекст (HTTP / STREAM) — состояние peer’ов (down-флаг, счётчики rise/fall, время следующей проверки, ownership и т.д.) разделяется между worker’ами.
+
+- **Гибкая настройка расписания и порогов**:
+
+  - `interval` — период между проверками
+  - `jitter` — случайная добавка к интервалу (для размазывания нагрузки)
+  - `fails` — сколько подряд неудачных проверок нужно, чтобы пометить peer down
+  - `passes` — сколько подряд успешных проверок нужно, чтобы вернуть peer в up
+  - `mandatory` — peer при первом появлении стартует в состоянии **down** (пока не пройдёт успешные проверки)
+  - `port` — порт, на который отправляется probe (может отличаться от порта upstream)
+  - `uri` (только HTTP) — путь HTTP-запроса проверки
+
+- **Блоки** `match` — декларативное описание критериев успешности ответа:
+
+  - HTTP: `status` (коды/диапазоны, отрицание), `header` (наличие/отсутствие, = / != / \~ / !\~), `body` (= / != / \~ / !\~)
+  - STREAM: `send` (что отправить) + один или несколько `expect` (= / != / \~ / !\~)
+
+- **Отчёт о состоянии** (`health_check_report`) — компактный текстовый дамп SHM-зоны: размер, peers, generation, per-worker counters (checks/walks) и активность `[p]`/`[r]`, список peer’ов.
+
+- **Безопасная модель ownership и ссылок** — probe’ы берут ownership peer’а, используют reference counting; peer никогда не освобождается, пока refs > 0.
+
+- **Совместимость с upstream zone** (динамические peer’ы) — модуль умеет ходить по peer’ам как из статической, так и из shared upstream-зоны.
+
+---
+
+## Перечень директив
+
+Директивы доступны в соответствующих контекстах HTTP и/или STREAM. Параметры, записываемые в виде `ключ=значение`, указываются через пробел после имени директивы (порядок не важен).
+
+### 1. `health_check_shm`
+
+**Контекст:** `http` (main) / `stream` (main)\
+**Синтаксис:** `health_check_shm [name=имя] [size=размер];`
+
+Создаёт (или указывает) shared-memory зону, в которой хранится состояние всех health-check peer’ов данного контекста.
+
+| Параметр | Описание | Значение по умолчанию |
+| --- | --- | --- |
+| `name` | Имя SHM-зоны | HTTP: `http_healthcheck_zone`<br>STREAM: `stream_healthcheck_zone` (аналогично) |
+| `size` | Размер зоны (поддерживаются суффиксы k/m) | ≈ 1m (+ небольшой запас, зависящий от generation) |
+
+**Пример:**
+
+```nginx
+http {
+    health_check_shm name=http_hc_zone size=4m;
+    ...
+}
+
+stream {
+    health_check_shm name=stream_hc_zone size=4m;
+    ...
+}
+```
+
+Рекомендуется всегда явно задавать `name` и достаточный `size`, если ожидается большое количество peer’ов.
+
+---
+
+### 2. `health_check`
+
+**Контекст:**
+
+- HTTP — `location` (обычно вместе с `proxy_pass` на upstream)
+- STREAM — `server`
+
+**Синтаксис (HTTP):**\
+`health_check type=... [interval=...] [jitter=...] [fails=...] [passes=...] [mandatory] [port=...] [uri=...] [match=имя];`
+
+**Синтаксис (STREAM):**\
+`health_check type=... upstream=имя [interval=...] [jitter=...] [fails=...] [passes=...] [mandatory] [port=...] [match=имя];`
+
+Основная директива, включающая проверки для peer’ов соответствующего upstream’а.
+
+#### Общие параметры
+
+| Параметр | Описание | По умолчанию | Примечания |
+| --- | --- | --- | --- |
+| `type` | Протокол проверки | **обязательный** | HTTP: `http` / `https` / `grpc` / `grpcs`<br>STREAM: `tcp` / `tls` / `udp` |
+| `interval` | Интервал между проверками | `5s` | Поддерживается синтаксис времени nginx (`1s`, `500ms`, `2m` …) |
+| `jitter` | Случайная добавка к `interval` | `0` | Уменьшает синхронизацию проверок между peer’ами/worker’ами |
+| `fails` | Число подряд неудачных проверок → peer **down** | `1` |  |
+| `passes` | Число подряд успешных проверок → peer **up** | `1` |  |
+| `mandatory` | Флаг (без значения) | отсутствует | Новый peer стартует в состоянии **down** |
+| `port` | Порт, на который идёт probe | порт peer’а из upstream | Позволяет проверять отдельный health-порт |
+| `match` | Имя блока `match` | — | Если не указан — для HTTP/HTTPS/gRPC используется упрощённая логика (успешный connect + для HTTP — 2xx и т.п., для gRPC — SERVING) |
+
+#### Параметры только HTTP
+
+| Параметр | Описание | По умолчанию |
+| --- | --- | --- |
+| `uri` | Путь HTTP-запроса проверки | `/` |
+
+#### Параметры только STREAM
+
+| Параметр | Описание | Примечания |
+| --- | --- | --- |
+| `upstream` | Имя `upstream`-блока, peer’ы которого проверяются | **обязательный** |
+
+**Особенности размещения:**
+
+- В HTTP директива ставится в `location`, в котором есть `proxy_pass` на именованный upstream. Модуль находит этот upstream и подписывается на его peer’ы.
+- В STREAM директива ставится в `server` и **обязательно** указывает `upstream=...`.
+
+**Примеры:**
+
+```nginx
+# HTTP
+location /api {
+    proxy_pass http://backend;
+    health_check type=http interval=2s fails=3 passes=2 match=m_ok mandatory;
+}
+
+location /grpc {
+    grpc_pass grpc://grpc_backend;
+    health_check type=grpc interval=5s;
+}
+
+# STREAM
+server {
+    listen 12345;
+    proxy_pass backend_stream;
+    health_check type=tcp interval=3s fails=2 passes=2 match=m_tcp upstream=backend_stream;
+}
+```
+
+---
+
+### 3. `match`
+
+**Контекст:** `http` (main) / `stream` (main)\
+**Синтаксис:** `match имя { ... }`
+
+Именованный блок критериев, на который ссылается `health_check ... match=имя`.
+
+#### HTTP-блок `match`
+
+Внутри блока допустимы директивы:
+
+`status [!] код|диапазон [код|диапазон ...];`
+
+- `200` — точный код
+- `200-299` — диапазон
+- `! 500-599` — отрицание (код **не** должен попадать в указанные)
+
+Можно указать несколько значений/диапазонов. Все условия объединяются логикой «подходит хотя бы одно» (с учётом флага `!`).
+
+`header Имя;` — заголовок должен присутствовать\
+`header ! Имя;` — заголовок должен отсутствовать\
+`header Имя = значение;` — точное равенство\
+`header Имя != значение;` — неравенство\
+`header Имя ~ regex;` — регулярное выражение (case-insensitive)\
+`header Имя !~ regex;` — regex не должен совпадать
+
+`body = "строка";`\
+`body != "строка";`\
+`body ~ regex;`\
+`body !~ regex;`
+
+Все условия внутри одного `match` должны выполниться одновременно (AND).
+
+**Пример:**
+
+```nginx
+match m_healthy {
+    status 200-299;
+    header X-Health = ok;
+    body ~ "ready|alive";
+}
+```
+
+#### STREAM-блок `match`
+
+`send "данные";` — что отправить peer’у (обязательно для содержательных проверок).
+
+`expect = "строка";`\
+`expect != "строка";`\
+`expect ~ regex;`\
+`expect !~ regex;`
+
+Можно указать несколько `expect` — все должны выполниться.
+
+**Пример:**
+
+```nginx
+match m_tcp_ok {
+    send "PING\r\n";
+    expect ~ "(?i)PONG";
+    expect !~ "ERROR";
+}
+```
+
+---
+
+### 4. `health_check_report`
+
+**Контекст:**  
+* HTTP — `location`  
+* STREAM — `server`
+
+**Синтаксис:** `health_check_report;`
+
+Параметров нет.
+
+Включает в данном location/server обработчик, который отдаёт **компактный** текстовый отчёт о содержимом SHM-зоны healthcheck.
+
+Отчёт предназначен для диагностики и мониторинга (в т.ч. stress-режима).
+
+**Пример конфигурации (HTTP):**
+```nginx
+location /hc-status {
+    health_check_report;
+}
+```
+
+**Пример конфигурации (STREAM):**
+```nginx
+server {
+    listen 127.0.0.1:19000;
+    health_check_report;
+}
+```
+
+#### Примеры запросов
+
+HTTP:
+```bash
+curl http://127.0.0.1/hc-status
+```
+
+STREAM:
+```bash
+nc 127.0.0.1 19000
+# отчёт приходит сразу после TCP-connect
+```
+
+#### Пример ответа
+
+```
+healthcheck shm "http_hc_zone"
+  size=4m used~18k free~4m peers=3/~250 buckets=128 gen=2 shm_gen=1 workers=4
+  w0:1842/12[p] w1:1799/12[r] w2:1811/11 w3:1805/12[p]
+
+peers:
+  127.0.0.1:18101 up=u_h01 free down=0 refs=1 int=1000 jit=0 f=0/1 p=1/1
+  127.0.0.1:18102 up=u_h02 checking(12345) down=1 refs=2 int=1000 jit=0 f=1/1 p=0/1
+  127.0.0.1:18211 up=u_p01 free down=0 refs=1 int=2000 jit=500 f=0/3 p=2/2
+  ...
+```
+
+#### Поля шапки
+
+| Поле | Описание |
+|------|----------|
+| `size` / `used~` / `free~` | размер зоны и оценка занятости (компактно: `64m`, `18k`, …) |
+| `peers=N/~M` | текущее число peer’ов / оценка вместимости |
+| `buckets` | число bucket’ов hash-таблицы |
+| `gen` | поколение reconcile (количествео синхронизаций peers) |
+| `shm_gen` | количство nginx reload |
+| `workers` | число worker-процессов |
+| `wN:Ci/Wi` | для worker N: **Ci** — сколько probe’ов он стартовал, **Wi** — сколько reconcile-walk’ов выполнил |
+| `[p]` | worker сейчас ведёт probe (есть ownership хотя бы одного peer) |
+| `[r]` | worker сейчас выполняет reconcile/walk |
+| *(без метки)* | worker idle |
+
+#### Поля строки peer’а
+
+| Поле | Описание |
+|------|----------|
+| `up=` | имя upstream |
+| `free` / `checking(PID)` | свободен или проверяется worker’ом с данным PID |
+| `down=0\|1` | 0 = up, 1 = down |
+| `refs` | число активных strong-ссылок |
+| `int` / `jit` | interval / jitter (msec) |
+| `f=cur/thr` | consecutive fails / порог `fails` |
+| `p=cur/thr` | consecutive passes / порог `passes` |
+
+---
+
+### 5. `health_check_stress` (опционально)
+
+**Контекст:** `http` (main) / `stream` (main)  
+**Доступность:** только при сборке с `-DNGX_HEALTHCHECK_STRESS`
+
+**Синтаксис:** `health_check_stress [peers=N] [delay=время] [overlap=0..100] [interval=время];`
+
+Включает stress-режим: вместо реальных probe’ов модуль генерирует большое количество фиктивных peer’ов (127.0.0.x) и имитирует цикл проверок. Используется для нагрузочного тестирования SHM, reference counting, ownership и т.п.
+
+| Имя        | Тип    | Значение по умолчанию | Описание |
+|------------|--------|-----------------------|----------|
+| `peers`    | число  | —                     | Сколько peer’ов создавать на каждый walk (рекомендуется десятки–тысячи) |
+| `delay`    | время  | —                     | Длительность «stub»-таймера вместо реального probe |
+| `overlap`  | число  | —                     | Процент peer’ов, которые пересекаются с предыдущим батчем (диапазон 0…100) |
+| `interval` | время  | —                     | Интервал, записываемый в peer |
+
+В stress-режиме реальные сетевые проверки отключены.
+
+---
+
+## Система тестов
+
+В репозитории есть готовый набор сценариев для проверки модуля end-to-end.
+
+### Состав
+
+| Файл | Назначение |
+|------|------------|
+| `test-run-hc.sh` | Основной runner: поднимает backend + nginx, прогоняет сценарии, проверяет UP/DOWN |
+| `test-nginx-hc.conf` | Конфиг nginx со всеми сценариями (HTTP + STREAM) |
+| `test-back-server-hc.conf` | Конфиг backend-сервера (какие ответы отдавать на каких портах) |
+| `back-server.py` | Универсальный backend (HTTP/HTTPS/gRPC/TCP/TLS/UDP), управляемый через control API |
+
+### Что покрывается
+
+Сценарии сгруппированы по префиксам:
+
+| Префикс | Что проверяется |
+|---------|-----------------|
+| **H** | HTTP match: status (код/диапазон/отрицание), header (= / != / ~ / !~ / present / absent), body |
+| **G** | gRPC / gRPCS health probes (статус SERVING) |
+| **S** | STREAM match: tcp / tls / udp, `send` + `expect` (= / != / ~ / !~) |
+| **M** | флаг `mandatory` (peer стартует down) |
+| **P** | параметр `port=` (probe идёт на отдельный порт) |
+| **F** | `fails=` — consecutive failures перед переходом в down |
+| **R** | `passes=` — consecutive successes перед переходом в up |
+| **U** | параметр `uri=` |
+| **D** | динамическая смена ответа backend’а mid-test (через control API) |
+| **C** | недоступный peer (connect fail → down) |
+| **MP** | multi-peer upstream (один up, один down) |
+| **I** | `interval=` (значение в отчёте + относительная частота probe’ов) |
+| **J** | `jitter=` (значение видно в SHM-отчёте) |
+
+Проверки идут двумя способами:
+* через клиентский запрос к location/server (curl / nc) — ожидается 2xx или 502/503;
+* напрямую по SHM-отчёту (`health_check_report`) — поле `down=0|1`.
+
+Runner также следит за живостью nginx (master/worker) и немедленно прерывает прогон при падении.
+
+### Как запускать
+
+Требования: `python3`, nginx собраный с модулем healthcheck (HTTP + STREAM), `curl`, `nc`.
+
+```bash
+chmod +x test-run-hc.sh
+
+# простой запуск (nginx ищется в PATH)
+./test-run-hc.sh
+
+# указать свой бинарник nginx
+NGINX_BIN=../nginx ./test-run-hc.sh
+```
+
+Полезные переменные окружения:
+
+| Переменная | По умолчанию | Описание |
+|------------|--------------|----------|
+| `NGINX_BIN` | `nginx` | Путь к бинарнику nginx |
+| `NGINX_PREFIX` | каталог `NGINX_BIN` | Префикс `-p` (от него ищутся `load_module` и логи) |
+| `WAIT_SEC` | `5` | Пауза после старта nginx, пока health-check’и успеют отработать |
+| `BACK_SERVER_QUIET` | `1` | `0` — показывать stdout/stderr backend’а |
+
+В конце выводится сводка вида `Results: N passed, M failed`. При любом fail скрипт завершается с кодом 1.
