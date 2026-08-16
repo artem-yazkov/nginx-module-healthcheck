@@ -1023,11 +1023,7 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
 
     *reqmng = NULL;
 
-    /*
-     * Entire probe state (ctx + buffers + conn_name) lives in one temporary
-     * pool.  _req_finalize() destroys the pool and therefore the ctx itself -
-     * no leak into cycle->pool.
-     */
+    /* entire probe state (ctx + buffers + conn_name) lives in one temporary pool */
     pool = ngx_create_pool(REQ_DATA_INIT_SIZE * 2, request->cycle->log);
     if (pool == NULL) {
         ngx_log_error(NGX_LOG_ERR, request->cycle->log, 0,
@@ -1049,12 +1045,6 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
     ctx->module_type   = request->module_type;
     ctx->log           = request->cycle->log;
     ctx->ssl           = request->ssl;
-    /*
-     * Default probe timeouts.  Previously 1s/200ms/200ms were far too
-     * aggressive and produced false downs on any non-local backend.
-     * 5s connect + 3s write/read is a reasonable baseline for healthchecks.
-     * (Full configurability via health_check timeout= would be a follow-up.)
-     */
     ctx->tmout_conn    = 5000;
     ctx->tmout_write   = 3000;
     ctx->tmout_read    = 3000;
@@ -1085,11 +1075,7 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
         goto failed;
     }
 
-    /*
-     * If health_check has an explicit port=N, override the peer address port
-     * used for the probe connection.  The SHM peer key still uses the
-     * upstream peer port; only the outbound check socket is redirected.
-     */
+    /* if health_check has an explicit port=N, override the peer address port */
     {
         ngx_uint_t  port = NGX_CONF_UNSET_UINT;
 
