@@ -78,7 +78,7 @@ typedef struct {
  * (ngx_cycle->conf_ctx is not safe during zone init).  Actual worker
  * count is published later from start_timers when the cycle is live.
  */
-#define NGX_HC_WORKERS_MAX          128
+#define NGX_HC_WORKERS_MAX          1024
 
 /* ================================================================== */
 /*  Key helpers                                                       */
@@ -208,12 +208,16 @@ ngx_hc_hash_init(ngx_slab_pool_t *pool, ngx_uint_t buckets)
 
     h = ngx_slab_calloc(pool, sizeof(ngx_hc_hash_t));
     if (h == NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "hc: slab alloc failed for hash table");
         return NULL;
     }
 
     h->size = buckets;
     h->buckets = ngx_slab_calloc(pool, buckets * sizeof(ngx_hc_hash_node_t *));
     if (h->buckets == NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "hc: slab alloc failed for hash buckets (n=%ui)", buckets);
         ngx_slab_free(pool, h);
         return NULL;
     }
@@ -290,11 +294,17 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
 
     node = ngx_slab_calloc(pool, sizeof(ngx_hc_hash_node_t));
     if (node == NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "hc: slab alloc failed for hash node (upstream=\"%V\")",
+                      upstream);
         return NULL;
     }
 
     node->upstream.data = ngx_slab_alloc(pool, upstream->len);
     if (node->upstream.data == NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "hc: slab alloc failed for upstream name (len=%uz, upstream=\"%V\")",
+                      upstream->len, upstream);
         ngx_slab_free(pool, node);
         return NULL;
     }
@@ -311,6 +321,9 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
 
     value = ngx_slab_calloc(pool, sizeof(ngx_hc_peer_t));
     if (value == NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "hc: slab alloc failed for peer object (upstream=\"%V\")",
+                      upstream);
         ngx_slab_free(pool, node->upstream.data);
         ngx_slab_free(pool, node);
         return NULL;
@@ -449,6 +462,8 @@ ngx_hc_timer_tree_init(ngx_slab_pool_t *pool)
 
     t = ngx_slab_calloc(pool, sizeof(ngx_hc_timer_tree_t));
     if (t == NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "hc: slab alloc failed for timer tree");
         return NULL;
     }
 
@@ -506,6 +521,8 @@ ngx_hc_timer_add_locked(ngx_hc_timer_tree_t *t, ngx_slab_pool_t *pool,
 
     tn = ngx_slab_alloc(pool, sizeof(ngx_hc_timer_node_t));
     if (tn == NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "hc: slab alloc failed for timer node");
         return NGX_ERROR;
     }
 
@@ -1388,6 +1405,14 @@ ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run)
         nw = (ccf && ccf->worker_processes > 0)
              ? (ngx_uint_t) ccf->worker_processes : 1;
         if (nw > NGX_HC_WORKERS_MAX) {
+            if (ngx_worker == 0) {
+                ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                              "hc: worker_processes=%ui exceeds "
+                              "NGX_HC_WORKERS_MAX=%ui, per-worker stats "
+                              "limited to first %ui workers",
+                              nw, (ngx_uint_t) NGX_HC_WORKERS_MAX,
+                              (ngx_uint_t) NGX_HC_WORKERS_MAX);
+            }
             nw = NGX_HC_WORKERS_MAX;
         }
 
@@ -1445,17 +1470,26 @@ ngx_hc_init_zone(ngx_shm_zone_t *shm_zone, void *data)
 
     ctx = ngx_slab_calloc(pool, sizeof(ngx_hc_shm_ctx_t));
     if (ctx == NULL) {
+        ngx_log_error(NGX_LOG_ERR, shm_zone->shm.log, 0,
+                      "hc: slab alloc failed for zone ctx \"%V\"",
+                      &shm_zone->shm.name);
         return NGX_ERROR;
     }
 
     ctx->hash = ngx_hc_hash_init(pool, buckets);
     if (ctx->hash == NULL) {
+        ngx_log_error(NGX_LOG_ERR, shm_zone->shm.log, 0,
+                      "hc: slab alloc failed for hash in zone \"%V\"",
+                      &shm_zone->shm.name);
         ngx_slab_free(pool, ctx);
         return NGX_ERROR;
     }
 
     ctx->timers = ngx_hc_timer_tree_init(pool);
     if (ctx->timers == NULL) {
+        ngx_log_error(NGX_LOG_ERR, shm_zone->shm.log, 0,
+                      "hc: slab alloc failed for timers in zone \"%V\"",
+                      &shm_zone->shm.name);
         /* destroy the already-created hash */
         ngx_shmtx_destroy(&ctx->hash->mutex);
         ngx_slab_free(pool, ctx->hash->buckets);
@@ -1484,6 +1518,9 @@ ngx_hc_init_zone(ngx_shm_zone_t *shm_zone, void *data)
                                    NGX_HC_WORKERS_MAX
                                    * sizeof(ngx_hc_worker_slot_t));
     if (ctx->workers == NULL) {
+        ngx_log_error(NGX_LOG_ERR, shm_zone->shm.log, 0,
+                      "hc: slab alloc failed for worker slots in zone \"%V\"",
+                      &shm_zone->shm.name);
         ngx_shmtx_destroy(&ctx->timers->mutex);
         ngx_slab_free(pool, ctx->timers);
         ngx_shmtx_destroy(&ctx->hash->mutex);
@@ -1547,7 +1584,7 @@ ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size,
     ngx_atomic_int_t      down, refs;
     ngx_int_t             r_in_progress;
     ngx_hc_worker_slot_t *workers;
-    u_char                probing[256];
+    u_char                probing[NGX_HC_WORKERS_MAX];
     u_char                workers_ok;
 
     if (zone == NULL || buf == NULL || size == 0) {
@@ -1582,7 +1619,7 @@ ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size,
     nworkers = ctx->nworkers;
     workers_ok = 0;
 
-    if (workers != NULL && nworkers > 0 && nworkers <= 256
+    if (workers != NULL && nworkers > 0 && nworkers <= NGX_HC_WORKERS_MAX
         && total > 0 && zone->shm.addr != NULL)
     {
         u_char *shm_start = zone->shm.addr;
