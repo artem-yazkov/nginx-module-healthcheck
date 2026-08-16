@@ -164,7 +164,7 @@ ngx_healthcheck_uphc_lookup_by_name(ngx_rbtree_t *tree, ngx_str_t *name,
 
 extern ngx_module_t ngx_http_healthcheck_module;
 extern ngx_module_t ngx_http_proxy_module;
-static ngx_uint_t   ngx_http_generation;
+ngx_uint_t          ngx_http_generation;   /* postconfig / reload counter */
 
 
 void
@@ -1027,7 +1027,7 @@ ngx_http_module_t ngx_healthcheck_conf_http = {
 /* ===================================================================== */
 
 extern ngx_module_t ngx_stream_healthcheck_module;
-static ngx_uint_t   ngx_stream_generation;
+ngx_uint_t          ngx_stream_generation; /* postconfig / reload counter */
 
 void
 _hc_stream_dbg_main(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
@@ -1609,6 +1609,9 @@ _hc_stream_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     if (!match) {
         return "memory allocation error at \"match\" directive handler";
     }
+    /* must use stream match size: array elements are stream_match_t;
+     * zeroing with http_match_t size overflows into neighbouring slots
+     * and corrupts later match names (e.g. m_s05 "not found"). */
     ngx_memzero(match, sizeof(ngx_healthcheck_stream_match_t));
     ngx_strdup_ntchar(cf->pool, &match->name, (char *)(((ngx_str_t *)cf->args->elts)[1]).data);
 

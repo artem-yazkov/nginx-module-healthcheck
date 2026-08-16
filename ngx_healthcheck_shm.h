@@ -128,8 +128,13 @@ void             ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run);
  * Snapshot is taken under the hash mutex; output may be truncated if
  * the buffer is too small (a trailing note is written when possible).
  */
+/*
+ * shm_generation is the process-local postconfig counter
+ * (ngx_http_generation / ngx_stream_generation) for this module.
+ */
 size_t           ngx_hc_shm_report(ngx_shm_zone_t *zone,
-                                   u_char *buf, size_t size);
+                                   u_char *buf, size_t size,
+                                   ngx_uint_t shm_generation);
 
 /*
  * Insert or refresh a peer (e.g. after resolve).

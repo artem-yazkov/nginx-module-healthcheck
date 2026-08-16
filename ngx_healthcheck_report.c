@@ -5,6 +5,9 @@
 extern ngx_module_t ngx_http_healthcheck_module;
 extern ngx_module_t ngx_stream_healthcheck_module;
 
+extern ngx_uint_t   ngx_http_generation;
+extern ngx_uint_t   ngx_stream_generation;
+
 ngx_int_t
 ngx_http_shm_report(ngx_http_request_t *r)
 {
@@ -34,7 +37,7 @@ ngx_http_shm_report(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    len = ngx_hc_shm_report(hmc->shm, b->pos, bufsize);
+    len = ngx_hc_shm_report(hmc->shm, b->pos, bufsize, ngx_http_generation);
     if (len == 0) {
         len = sizeof("healthcheck shm: empty\n") - 1;
         ngx_memcpy(b->pos, "healthcheck shm: empty\n", len);
@@ -86,7 +89,7 @@ ngx_stream_shm_report(ngx_stream_session_t *s)
         return;
     }
 
-    len = ngx_hc_shm_report(hmc->shm, b->pos, bufsize);
+    len = ngx_hc_shm_report(hmc->shm, b->pos, bufsize, ngx_stream_generation);
     if (len == 0) {
         /* zone not ready - still send a minimal line */
         len = sizeof("healthcheck shm: empty\n") - 1;

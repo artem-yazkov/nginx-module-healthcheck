@@ -34,6 +34,17 @@ typedef struct {
     ngx_shmtx_sh_t          lock;
 } ngx_hc_timer_tree_t;
 
+/*
+ * Per-worker counters and identity, stored in SHM so any worker can
+ * render a consistent report.  Indexed by ngx_worker (0 .. nworkers-1).
+ * pid is published once from start_timers; checks/walks are atomic.
+ */
+typedef struct {
+    ngx_atomic_t            checks;   /* successful try_own / started probes */
+    ngx_atomic_t            walks;    /* reconcile walks performed */
+    ngx_atomic_t            pid;      /* ngx_pid of the worker (0 = unset) */
+} ngx_hc_worker_slot_t;
+
 struct ngx_hc_shm_ctx_s {
     ngx_hc_hash_t          *hash;
     ngx_hc_timer_tree_t    *timers;
@@ -43,6 +54,9 @@ struct ngx_hc_shm_ctx_s {
     ngx_atomic_t            reconcile_in_progress;  /* 0/1: exclusive claim for reconcile */
     ngx_atomic_t            reconcile_start;        /* msec when current reconcile claimed */
     ngx_pid_t               reconcile_owner;        /* worker that currently holds the claim */
+
+    ngx_hc_worker_slot_t   *workers;
+    ngx_uint_t              nworkers;
 };
 
 typedef struct {
@@ -58,6 +72,13 @@ typedef struct {
 #define NGX_HC_BATCH_MAX            128
 #define NGX_HC_DEFAULT_INTERVAL     5000
 #define NGX_HC_RECONCILE_MAX_NODES  4096   /* soft limit per reconcile pass */
+
+/*
+ * Max worker slots in SHM.  Allocated in init_zone without reading conf
+ * (ngx_cycle->conf_ctx is not safe during zone init).  Actual worker
+ * count is published later from start_timers when the cycle is live.
+ */
+#define NGX_HC_WORKERS_MAX          128
 
 /* ================================================================== */
 /*  Key helpers                                                       */
@@ -1034,6 +1055,10 @@ ngx_hc_check_timer_handler(ngx_event_t *ev)
 
     ngx_shmtx_unlock(&ctx->timers->mutex);
 
+    if (n > 0 && ctx->workers && ngx_worker < ctx->nworkers) {
+        (void) ngx_atomic_fetch_add(&ctx->workers[ngx_worker].checks, n);
+    }
+
     for (i = 0; i < n; i++) {
         if (run->on_healthcheck) {
             run->on_healthcheck(ctx, pool, batch[i]);
@@ -1088,7 +1113,7 @@ ngx_hc_reconcile_timer_handler(ngx_event_t *ev)
      * If the flag is set we only steal when the previous claim is
      * clearly dead or pathologically long.  Prefer kill(owner, 0)
      * so that a live (even slow) reconcile is not interrupted by
-     * another worker.  The time bound (4× interval) is only a
+     * another worker.  The time bound (4x interval) is only a
      * safety net for the case where the owning worker is still
      * alive but completely stuck.
      */
@@ -1118,6 +1143,10 @@ ngx_hc_reconcile_timer_handler(ngx_event_t *ev)
     ctx->reconcile_start = now;
     ctx->reconcile_owner = ngx_pid;
     ngx_shmtx_unlock(&ctx->hash->mutex);
+
+    if (ctx->workers && ngx_worker < ctx->nworkers) {
+        (void) ngx_atomic_fetch_add(&ctx->workers[ngx_worker].walks, 1);
+    }
 
     ngx_hc_reconcile(ctx, pool, run->on_walk, run->walk_ctx);
 
@@ -1339,8 +1368,35 @@ ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 void
 ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run)
 {
+    ngx_hc_shm_ctx_t  *ctx;
+
     if (run == NULL || run->zone == NULL) {
         return;
+    }
+
+    ctx = run->zone->data;
+    if (ctx && ctx->workers) {
+        ngx_core_conf_t  *ccf;
+        ngx_uint_t        nw;
+
+        /*
+         * Cycle is live here: safe to read worker_processes and shrink
+         * nworkers from the allocation capacity down to the real count.
+         */
+        ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx,
+                                               ngx_core_module);
+        nw = (ccf && ccf->worker_processes > 0)
+             ? (ngx_uint_t) ccf->worker_processes : 1;
+        if (nw > NGX_HC_WORKERS_MAX) {
+            nw = NGX_HC_WORKERS_MAX;
+        }
+
+        /* all workers write the same value; no need for atomics */
+        ctx->nworkers = nw;
+
+        if (ngx_worker < nw) {
+            ctx->workers[ngx_worker].pid = (ngx_atomic_t) ngx_pid;
+        }
     }
 
     ngx_memzero(&run->check_ev, sizeof(ngx_event_t));
@@ -1414,11 +1470,36 @@ ngx_hc_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     ctx->reconcile_in_progress = 0;
     ctx->reconcile_start = 0;
     ctx->reconcile_owner = NGX_INVALID_PID;
+    ctx->workers = NULL;
+    ctx->nworkers = 0;
+
+    /*
+     * Do NOT call ngx_get_conf(ngx_cycle->conf_ctx, ...) here: during
+     * ngx_init_cycle zone init, ngx_cycle still points at the old/temp
+     * cycle and conf_ctx may be NULL -> SEGV.
+     * Allocate a fixed-capacity table; start_timers publishes the real
+     * worker_processes count once the cycle is live.
+     */
+    ctx->workers = ngx_slab_calloc(pool,
+                                   NGX_HC_WORKERS_MAX
+                                   * sizeof(ngx_hc_worker_slot_t));
+    if (ctx->workers == NULL) {
+        ngx_shmtx_destroy(&ctx->timers->mutex);
+        ngx_slab_free(pool, ctx->timers);
+        ngx_shmtx_destroy(&ctx->hash->mutex);
+        ngx_slab_free(pool, ctx->hash->buckets);
+        ngx_slab_free(pool, ctx->hash);
+        ngx_slab_free(pool, ctx);
+        return NGX_ERROR;
+    }
+    /* capacity until start_timers sets the real count */
+    ctx->nworkers = NGX_HC_WORKERS_MAX;
+
     shm_zone->data = ctx;
 
     ngx_log_error(NGX_LOG_INFO, shm_zone->shm.log, 0,
-                  "hc: zone \"%V\" ready buckets=%ui",
-                  &shm_zone->shm.name, buckets);
+                  "hc: zone \"%V\" ready buckets=%ui workers_cap=%ui",
+                  &shm_zone->shm.name, buckets, (ngx_uint_t) NGX_HC_WORKERS_MAX);
     return NGX_OK;
 }
 
@@ -1435,21 +1516,39 @@ ngx_hc_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     (sizeof(ngx_hc_hash_node_t) + sizeof(ngx_hc_peer_t)  \
      + sizeof(ngx_hc_timer_node_t) + 64)
 
-size_t
-ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size)
+/* compact size: 64m / 512k / 1234 */
+static u_char *
+ngx_hc_report_size(u_char *p, u_char *last, size_t n)
 {
-    u_char            *p, *last;
-    ngx_uint_t         i, peers, buckets;
-    ngx_atomic_int_t   peer_count;
-    size_t             total, used, free_est, header;
-    ngx_hc_shm_ctx_t  *ctx;
-    ngx_hc_hash_t     *h;
-    ngx_hc_hash_node_t *node;
-    ngx_hc_peer_t     *peer;
-    u_char             addr[NGX_SOCKADDR_STRLEN];
-    size_t             addr_len;
-    ngx_pid_t          owner;
-    ngx_atomic_int_t   down, refs;
+    if (n >= 1024 * 1024) {
+        return ngx_slprintf(p, last, "%uzm", n / (1024 * 1024));
+    }
+    if (n >= 1024) {
+        return ngx_slprintf(p, last, "%uzk", n / 1024);
+    }
+    return ngx_slprintf(p, last, "%uz", n);
+}
+
+size_t
+ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size,
+                  ngx_uint_t shm_generation)
+{
+    u_char               *p, *last;
+    ngx_uint_t            i, w, peers, buckets, nworkers;
+    ngx_atomic_int_t      peer_count;
+    size_t                total, used, free_est, header, max_peers;
+    ngx_hc_shm_ctx_t     *ctx;
+    ngx_hc_hash_t        *h;
+    ngx_hc_hash_node_t   *node;
+    ngx_hc_peer_t        *peer;
+    u_char                addr[NGX_SOCKADDR_STRLEN];
+    size_t                addr_len;
+    ngx_pid_t             owner, r_owner;
+    ngx_atomic_int_t      down, refs;
+    ngx_int_t             r_in_progress;
+    ngx_hc_worker_slot_t *workers;
+    u_char                probing[256];
+    u_char                workers_ok;
 
     if (zone == NULL || buf == NULL || size == 0) {
         return 0;
@@ -1459,59 +1558,155 @@ ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size)
     last = buf + size;
 
     ctx = zone->data;
-    if (ctx == NULL || ctx->hash == NULL) {
-        p = ngx_slprintf(p, last,
-                         "healthcheck shm: zone not initialised\n");
+    if (ctx == NULL || ctx->hash == NULL || ctx->hash->buckets == NULL) {
+        p = ngx_slprintf(p, last, "healthcheck shm: zone not initialised\n");
         goto done;
     }
 
     h = ctx->hash;
     total = zone->shm.size;
     buckets = h->size;
-    peer_count = ctx->peer_count;   /* atomic read, approximate */
+    if (buckets == 0) {
+        p = ngx_slprintf(p, last, "healthcheck shm: bad hash\n");
+        goto done;
+    }
+
+    peer_count = ctx->peer_count;
+
+    /*
+     * Workers array lives in the same SHM segment.  Validate pointer and
+     * count so a stale zone (module upgrade + reload without zone recreate)
+     * cannot SEGV the report handler.
+     */
+    workers = ctx->workers;
+    nworkers = ctx->nworkers;
+    workers_ok = 0;
+
+    if (workers != NULL && nworkers > 0 && nworkers <= 256
+        && total > 0 && zone->shm.addr != NULL)
+    {
+        u_char *shm_start = zone->shm.addr;
+        u_char *shm_end   = shm_start + total;
+        u_char *w_start   = (u_char *) workers;
+        u_char *w_end     = w_start + nworkers * sizeof(ngx_hc_worker_slot_t);
+
+        if (w_start >= shm_start && w_end <= shm_end && w_start < w_end) {
+            workers_ok = 1;
+        }
+    }
+
+    if (!workers_ok) {
+        workers = NULL;
+        nworkers = 0;
+    }
 
     header = sizeof(ngx_hc_shm_ctx_t) + sizeof(ngx_hc_hash_t)
            + sizeof(ngx_hc_timer_tree_t)
-           + buckets * sizeof(ngx_hc_hash_node_t *);
+           + buckets * sizeof(ngx_hc_hash_node_t *)
+           + nworkers * sizeof(ngx_hc_worker_slot_t);
     used = header + (size_t) peer_count * NGX_HC_REPORT_PER_PEER;
     if (used > total) {
         used = total;
     }
     free_est = total - used;
 
-    /* rough upper bound on peers that still fit into the zone */
-    {
-        size_t  max_peers = peer_count
-                          + free_est / NGX_HC_REPORT_PER_PEER;
-        if (max_peers < (size_t) peer_count) {
-            max_peers = (size_t) peer_count;
-        }
-
-        p = ngx_slprintf(p, last,
-                         "healthcheck shared memory zone \"%V\"\n"
-                         "  size:      %uz bytes\n"
-                         "  used(est): %uz bytes\n"
-                         "  free(est): %uz bytes\n"
-                         "  peers:     %A / ~%uz  (hash buckets: %ui)\n"
-                         "  generation:%A\n"
-                         "\n"
-                         "peers:\n",
-                         &zone->shm.name,
-                         total, used, free_est,
-                         peer_count, max_peers, buckets,
-                         ctx->generation);
+    max_peers = peer_count + free_est / NGX_HC_REPORT_PER_PEER;
+    if (max_peers < (size_t) peer_count) {
+        max_peers = (size_t) peer_count;
     }
+
+    p = ngx_slprintf(p, last, "healthcheck shm \"%V\"\n  size=",
+                     &zone->shm.name);
+    p = ngx_hc_report_size(p, last, total);
+    p = ngx_slprintf(p, last, " used~");
+    p = ngx_hc_report_size(p, last, used);
+    p = ngx_slprintf(p, last, " free~");
+    p = ngx_hc_report_size(p, last, free_est);
+    p = ngx_slprintf(p, last,
+                     " peers=%A/~%uz buckets=%ui gen=%A shm_gen=%ui workers=%ui\n",
+                     peer_count, max_peers, buckets,
+                     ctx->generation, shm_generation, nworkers);
 
     if (p >= last) {
         goto done;
     }
 
-    peers = 0;
+    ngx_memzero(probing, sizeof(probing));
+    r_in_progress = (ngx_int_t) ctx->reconcile_in_progress;
+    r_owner = ctx->reconcile_owner;
 
+    peers = 0;
     ngx_shmtx_lock(&h->mutex);
 
-    for (i = 0; i < h->size; i++) {
+    /* pass 1: which workers currently own a peer */
+    if (workers_ok) {
+        for (i = 0; i < buckets; i++) {
+            for (node = h->buckets[i]; node; node = node->next) {
+                peer = node->peer;
+                if (peer == NULL) {
+                    continue;
+                }
+                owner = peer->owner;
+                if (owner != NGX_INVALID_PID) {
+                    for (w = 0; w < nworkers; w++) {
+                        if ((ngx_pid_t) workers[w].pid == owner) {
+                            probing[w] = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* worker counters line */
+    if (workers_ok && p < last) {
+        p = ngx_slprintf(p, last, "  ");
+        for (w = 0; w < nworkers; w++) {
+            ngx_atomic_int_t  c, wk;
+            ngx_pid_t         wpid;
+            const char       *tag;
+
+            c    = workers[w].checks;
+            wk   = workers[w].walks;
+            wpid = (ngx_pid_t) workers[w].pid;
+
+            tag = "";
+            if (r_in_progress && wpid != 0 && wpid == r_owner) {
+                tag = "[r]";
+            } else if (probing[w]) {
+                tag = "[p]";
+            }
+
+            if (w == 0) {
+                p = ngx_slprintf(p, last, "w%ui:%A/%A%s", w, c, wk, tag);
+            } else {
+                p = ngx_slprintf(p, last, " w%ui:%A/%A%s", w, c, wk, tag);
+            }
+
+            if (p >= last) {
+                break;
+            }
+        }
+        if (p < last) {
+            p = ngx_slprintf(p, last, "\n");
+        }
+    }
+
+    if (p < last) {
+        p = ngx_slprintf(p, last, "\npeers:\n");
+    }
+
+    if (p >= last) {
+        ngx_shmtx_unlock(&h->mutex);
+        goto truncated;
+    }
+
+    /* pass 2: peer lines */
+    for (i = 0; i < buckets; i++) {
         for (node = h->buckets[i]; node; node = node->next) {
+            ngx_str_t  up;
+
             peer = node->peer;
             if (peer == NULL) {
                 continue;
@@ -1519,44 +1714,45 @@ ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size)
 
             peers++;
 
-            addr_len = ngx_sock_ntop((struct sockaddr *) &node->sockaddr,
-                                     node->socklen, addr,
-                                     NGX_SOCKADDR_STRLEN, 1);
+            addr_len = 0;
+            if (node->socklen > 0
+                && node->socklen <= sizeof(struct sockaddr_storage))
+            {
+                addr_len = ngx_sock_ntop((struct sockaddr *) &node->sockaddr,
+                                         node->socklen, addr,
+                                         NGX_SOCKADDR_STRLEN, 1);
+            }
 
             owner = peer->owner;
             down  = peer->down;
             refs  = peer->refs;
 
+            up = node->upstream;
+            if (up.data == NULL) {
+                up.len = 0;
+            }
+
             if (owner != NGX_INVALID_PID) {
                 p = ngx_slprintf(p, last,
-                                 "  %*s  upstream=%V  "
-                                 "status=checking(worker %P)  "
-                                 "down=%A  refs=%A  "
-                                 "interval=%M  jitter=%M  "
-                                 "fails=%ui/%ui  passes=%ui/%ui\n",
+                                 "  %*s up=%V checking(%P) down=%A refs=%A "
+                                 "int=%M jit=%M f=%ui/%ui p=%ui/%ui\n",
                                  (int) addr_len, addr,
-                                 &node->upstream,
-                                 owner, down, refs,
+                                 &up, owner, down, refs,
                                  peer->interval, peer->jitter,
                                  peer->fall_count, peer->fails,
                                  peer->rise_count, peer->passes);
             } else {
                 p = ngx_slprintf(p, last,
-                                 "  %*s  upstream=%V  "
-                                 "status=free  "
-                                 "down=%A  refs=%A  "
-                                 "interval=%M  jitter=%M  "
-                                 "fails=%ui/%ui  passes=%ui/%ui\n",
+                                 "  %*s up=%V free down=%A refs=%A "
+                                 "int=%M jit=%M f=%ui/%ui p=%ui/%ui\n",
                                  (int) addr_len, addr,
-                                 &node->upstream,
-                                 down, refs,
+                                 &up, down, refs,
                                  peer->interval, peer->jitter,
                                  peer->fall_count, peer->fails,
                                  peer->rise_count, peer->passes);
             }
 
             if (p >= last) {
-                /* buffer full - stop walking under lock */
                 ngx_shmtx_unlock(&h->mutex);
                 goto truncated;
             }
@@ -1573,7 +1769,6 @@ ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size)
 
 truncated:
     if (size > 20) {
-        /* overwrite the tail with a truncation marker */
         p = ngx_slprintf(last - 18, last, "\n... truncated\n");
     }
 
