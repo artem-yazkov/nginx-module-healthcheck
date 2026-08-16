@@ -22,8 +22,8 @@ struct ngx_healthcheck_reqmng_s {
     ngx_uint_t                            proto_type;
     struct sockaddr_storage               sockaddr;
     socklen_t                             socklen;
-    ngx_str_t                             conn_name;
-    ngx_str_t                             host;
+    ngx_str_t                             conn_name;   /* "IP:port" for logging */
+    ngx_str_t                             host;        /* "IP" or hostname without port (Host/SNI/:authority) */
 
     reqmng_generator_fn                   req_generator;
     ngx_event_t                           timer_wait;
@@ -127,7 +127,11 @@ _req_ssl_init(reqmng_ctx_t *ctx)
         return NGX_ERROR;
     }
 
-    /* SNI: use host without port */
+    /*
+     * SNI: use host without port.  Skip pure numeric IPs — many servers
+     * reject IP-literal SNI and the handshake would fail for no good reason.
+     * Hostname-looking strings (contain a letter) get SNI set.
+     */
     if (ctx->host.len > 0) {
         for (i = 0; i < ctx->host.len; i++) {
             u_char ch = ctx->host.data[i];
@@ -403,6 +407,10 @@ _req_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
         ctx->conn.connection = NULL;
     }
 
+    /*
+     * User / protocol completion callback must run while the pool
+     * (and therefore ctx / conn_name / buffers) is still alive.
+     */
     if (ctx->on_complete) {
         ctx->on_complete(ctx);
         ctx->on_complete = NULL;
@@ -412,8 +420,10 @@ _req_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
     ctx->pool = NULL;
 
     if (pool) {
+        /* destroys the temporary pool and the reqmng object itself */
         ngx_destroy_pool(pool);
     }
+    /* ctx is invalid after this point */
 }
 
 /* ================ Common Management ================== */
@@ -466,7 +476,7 @@ _reqmng_http_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
     ngx_str_t uri  = (ctx->hc_http && ctx->hc_http->uri.len)
                      ? ctx->hc_http->uri
                      : (ngx_str_t)ngx_string("/");
-
+    /* fmt length upper bound: fixed text + uri + host */
     static const char req_fmt[] =
         "GET %V HTTP/1.1\r\n"
         "Host: %V\r\n"
@@ -1023,7 +1033,11 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
 
     *reqmng = NULL;
 
-    /* entire probe state (ctx + buffers + conn_name) lives in one temporary pool */
+    /*
+     * Entire probe state (ctx + buffers + conn_name) lives in one temporary
+     * pool.  _req_finalize() destroys the pool and therefore the ctx itself -
+     * no leak into cycle->pool.
+     */
     pool = ngx_create_pool(REQ_DATA_INIT_SIZE * 2, request->cycle->log);
     if (pool == NULL) {
         ngx_log_error(NGX_LOG_ERR, request->cycle->log, 0,
@@ -1045,6 +1059,12 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
     ctx->module_type   = request->module_type;
     ctx->log           = request->cycle->log;
     ctx->ssl           = request->ssl;
+    /*
+     * Default probe timeouts.  Previously 1s/200ms/200ms were far too
+     * aggressive and produced false downs on any non-local backend.
+     * 5s connect + 3s write/read is a reasonable baseline for healthchecks.
+     * (Full configurability via health_check timeout= would be a follow-up.)
+     */
     ctx->tmout_conn    = 5000;
     ctx->tmout_write   = 3000;
     ctx->tmout_read    = 3000;
@@ -1075,7 +1095,11 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
         goto failed;
     }
 
-    /* if health_check has an explicit port=N, override the peer address port */
+    /*
+     * If health_check has an explicit port=N, override the peer address port
+     * used for the probe connection.  The SHM peer key still uses the
+     * upstream peer port; only the outbound check socket is redirected.
+     */
     {
         ngx_uint_t  port = NGX_CONF_UNSET_UINT;
 
@@ -1186,7 +1210,7 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
 
 failed:
     _req_finalize(ctx, NGX_ERROR);
-    *reqmng = NULL;
+    *reqmng = NULL;   /* ctx was destroyed with the pool */
     return NGX_ERROR;
 }
 

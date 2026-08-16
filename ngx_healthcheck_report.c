@@ -17,6 +17,8 @@ ngx_http_shm_report(ngx_http_request_t *r)
     ngx_healthcheck_http_main_t *hmc;
     size_t                       len;
     static const size_t          bufsize = 64 * 1024;
+    static const char            not_cfg[] = "healthcheck shm: not configured\n";
+    static const char            empty[]   = "healthcheck shm: empty\n";
 
     if (r->method != NGX_HTTP_GET && r->method != NGX_HTTP_HEAD) {
         return NGX_HTTP_NOT_ALLOWED;
@@ -28,19 +30,21 @@ ngx_http_shm_report(ngx_http_request_t *r)
     }
 
     hmc = ngx_http_get_module_main_conf(r, ngx_http_healthcheck_module);
-    if (hmc == NULL || hmc->shm == NULL) {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    }
 
     b = ngx_create_temp_buf(r->pool, bufsize);
     if (b == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    len = ngx_hc_shm_report(hmc->shm, b->pos, bufsize, ngx_http_generation);
-    if (len == 0) {
-        len = sizeof("healthcheck shm: empty\n") - 1;
-        ngx_memcpy(b->pos, "healthcheck shm: empty\n", len);
+    if (hmc == NULL || hmc->shm == NULL) {
+        len = sizeof(not_cfg) - 1;
+        ngx_memcpy(b->pos, not_cfg, len);
+    } else {
+        len = ngx_hc_shm_report(hmc->shm, b->pos, bufsize, ngx_http_generation);
+        if (len == 0) {
+            len = sizeof(empty) - 1;
+            ngx_memcpy(b->pos, empty, len);
+        }
     }
 
     b->last = b->pos + len;
@@ -74,14 +78,12 @@ ngx_stream_shm_report(ngx_stream_session_t *s)
     size_t                         len;
     /* fixed size: enough for thousands of peers; truncation is handled */
     static const size_t            bufsize = 64 * 1024;
+    static const char              not_cfg[] = "healthcheck shm: not configured\n";
+    static const char              empty[]   = "healthcheck shm: empty\n";
 
     c = s->connection;
 
     hmc = ngx_stream_get_module_main_conf(s, ngx_stream_healthcheck_module);
-    if (hmc == NULL || hmc->shm == NULL) {
-        ngx_stream_finalize_session(s, NGX_STREAM_INTERNAL_SERVER_ERROR);
-        return;
-    }
 
     b = ngx_create_temp_buf(c->pool, bufsize);
     if (b == NULL) {
@@ -89,11 +91,15 @@ ngx_stream_shm_report(ngx_stream_session_t *s)
         return;
     }
 
-    len = ngx_hc_shm_report(hmc->shm, b->pos, bufsize, ngx_stream_generation);
-    if (len == 0) {
-        /* zone not ready - still send a minimal line */
-        len = sizeof("healthcheck shm: empty\n") - 1;
-        ngx_memcpy(b->pos, "healthcheck shm: empty\n", len);
+    if (hmc == NULL || hmc->shm == NULL) {
+        len = sizeof(not_cfg) - 1;
+        ngx_memcpy(b->pos, not_cfg, len);
+    } else {
+        len = ngx_hc_shm_report(hmc->shm, b->pos, bufsize, ngx_stream_generation);
+        if (len == 0) {
+            len = sizeof(empty) - 1;
+            ngx_memcpy(b->pos, empty, len);
+        }
     }
 
     b->last = b->pos + len;

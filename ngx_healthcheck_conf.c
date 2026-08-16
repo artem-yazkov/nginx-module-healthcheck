@@ -390,26 +390,40 @@ _hc_http_postconfiguration(ngx_conf_t *cf)
     ngx_http_healthcheck_add_peer     = _hc_http_add_peer;
     ngx_http_healthcheck_is_peer_down = _hc_http_is_peer_down;
 
+    /*
+     * Create the SHM zone only when something will actually use it:
+     *   - at least one health_check directive, or
+     *   - stress mode enabled.
+     */
     {
-        ngx_str_t  zname = hmc->shm_name.len
-                           ? hmc->shm_name
-                           : (ngx_str_t) ngx_string("http_healthcheck_zone");
-
-        size_t     zsize = (hmc->shm_size ? hmc->shm_size : (size_t) 1024 * 1024)
-                           + ngx_http_generation * ngx_pagesize;
-
-        ngx_shm_zone_t *shm = ngx_shared_memory_add(cf, &zname, zsize,
-                                                     &ngx_http_healthcheck_module);
-        if (!shm) {
-            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                          "postconfiguration:: can't create SHM Zone \"%V\"", &zname);
-            return NGX_ERROR;
+        ngx_uint_t need_shm = (hmc->healthchecks.nelts > 0);
+#if (NGX_HEALTHCHECK_STRESS)
+        if (hmc->stress_enabled) {
+            need_shm = 1;
         }
-        shm->init = ngx_hc_init_zone;
-        shm->data = NULL;
-        hmc->shm  = shm;
+#endif
+        if (need_shm) {
+            ngx_str_t  zname = hmc->shm_name.len
+                               ? hmc->shm_name
+                               : (ngx_str_t) ngx_string("http_healthcheck_zone");
+            size_t     zsize = (hmc->shm_size ? hmc->shm_size : (size_t) 1024 * 1024)
+                               + ngx_http_generation * ngx_pagesize;
+
+            ngx_shm_zone_t *shm = ngx_shared_memory_add(cf, &zname, zsize,
+                                                         &ngx_http_healthcheck_module);
+            if (!shm) {
+                ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                              "postconfiguration:: can't create SHM Zone \"%V\"",
+                              &zname);
+                return NGX_ERROR;
+            }
+            shm->init = ngx_hc_init_zone;
+            shm->data = NULL;
+            hmc->shm  = shm;
+
+            ngx_http_generation++;
+        }
     }
-    ngx_http_generation++;
 
     return NGX_OK;
 }
@@ -1217,25 +1231,41 @@ _hc_stream_postconfiguration(ngx_conf_t *cf)
     ngx_stream_healthcheck_add_peer     = _hc_stream_add_peer;
     ngx_stream_healthcheck_is_peer_down = _hc_stream_is_peer_down;
 
+    /*
+     * Create the SHM zone only when something will actually use it:
+     *   - at least one health_check directive, or
+     *   - stress mode enabled.
+     */
     {
-        ngx_str_t  zname = hmc->shm_name.len
-                           ? hmc->shm_name
-                           : (ngx_str_t) ngx_string("stream_healthcheck_zone");
-        size_t     zsize = (hmc->shm_size ? hmc->shm_size : (size_t) 1024 * 1024)
-                           + ngx_stream_generation * ngx_pagesize;
-
-        ngx_shm_zone_t *shm = ngx_shared_memory_add(cf, &zname, zsize,
-                                                     &ngx_stream_healthcheck_module);
-        if (!shm) {
-            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                          "postconfiguration:: can't create SHM Zone \"%V\"", &zname);
-            return NGX_ERROR;
+        ngx_uint_t need_shm = (hmc->healthchecks.nelts > 0);
+#if (NGX_HEALTHCHECK_STRESS)
+        if (hmc->stress_enabled) {
+            need_shm = 1;
         }
-        shm->init = ngx_hc_init_zone;
-        shm->data = NULL;
-        hmc->shm  = shm;
+#endif
+        if (need_shm) {
+            ngx_str_t  zname = hmc->shm_name.len
+                               ? hmc->shm_name
+                               : (ngx_str_t) ngx_string("stream_healthcheck_zone");
+
+            size_t     zsize = (hmc->shm_size ? hmc->shm_size : (size_t) 1024 * 1024)
+                               + ngx_stream_generation * ngx_pagesize;
+
+            ngx_shm_zone_t *shm = ngx_shared_memory_add(cf, &zname, zsize,
+                                                         &ngx_stream_healthcheck_module);
+            if (!shm) {
+                ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                              "postconfiguration:: can't create SHM Zone \"%V\"",
+                              &zname);
+                return NGX_ERROR;
+            }
+            shm->init = ngx_hc_init_zone;
+            shm->data = NULL;
+            hmc->shm  = shm;
+
+            ngx_stream_generation++;
+        }
     }
-    ngx_stream_generation++;
 
     return NGX_OK;
 }
@@ -1608,7 +1638,9 @@ _hc_stream_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     if (!match) {
         return "memory allocation error at \"match\" directive handler";
     }
-
+    /* must use stream match size: array elements are stream_match_t;
+     * zeroing with http_match_t size overflows into neighbouring slots
+     * and corrupts later match names (e.g. m_s05 "not found"). */
     ngx_memzero(match, sizeof(ngx_healthcheck_stream_match_t));
     ngx_strdup_ntchar(cf->pool, &match->name, (char *)(((ngx_str_t *)cf->args->elts)[1]).data);
 
