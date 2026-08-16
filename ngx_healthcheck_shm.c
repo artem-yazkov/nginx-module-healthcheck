@@ -1158,7 +1158,17 @@ ngx_hc_peer_next_delay(ngx_hc_peer_t *value)
 static ngx_msec_t
 ngx_hc_peer_apply_config(ngx_hc_peer_t *value, ngx_hc_peer_ref_t *peer_ref)
 {
-    ngx_msec_t  interval;
+    ngx_msec_t    interval;
+    ngx_uint_t    is_new;
+    ngx_atomic_t  d, old;
+
+    /*
+     * A freshly slab-calloc'd peer has interval == 0.  After the first
+     * apply_config it is always > 0.  Use that to apply mandatory only
+     * once (initial down state), so later walks/reconciles do not wipe
+     * rise/fall results.
+     */
+    is_new = (value->interval == 0);
 
     interval = peer_ref->interval ? peer_ref->interval
                                   : NGX_HC_DEFAULT_INTERVAL;
@@ -1167,6 +1177,18 @@ ngx_hc_peer_apply_config(ngx_hc_peer_t *value, ngx_hc_peer_ref_t *peer_ref)
     value->jitter   = peer_ref->jitter;
     value->fails    = peer_ref->fails  ? peer_ref->fails  : 1;
     value->passes   = peer_ref->passes ? peer_ref->passes : 1;
+
+    if (is_new) {
+        /* mandatory -> start down until first successful checks;
+         * otherwise start up (down=0). */
+        d = peer_ref->mandatory ? 1 : 0;
+        for ( ;; ) {
+            old = value->down;
+            if (ngx_atomic_cmp_set(&value->down, old, d)) {
+                break;
+            }
+        }
+    }
 
     return interval;
 }

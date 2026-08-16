@@ -33,10 +33,11 @@ ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
         }
 
         /* prefer configured params from the first HC of this upstream */
-        ref.interval = 5000;
-        ref.jitter   = 0;
-        ref.fails    = 1;
-        ref.passes   = 1;
+        ref.interval   = 5000;
+        ref.jitter     = 0;
+        ref.fails      = 1;
+        ref.passes     = 1;
+        ref.mandatory  = 0;
         hcs = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, usc);
         if (hcs && hcs->nelts > 0) {
             ngx_healthcheck_http_hc_t *hc0 =
@@ -52,6 +53,7 @@ ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
                 if (hc0->passes) {
                     ref.passes = hc0->passes;
                 }
+                ref.mandatory = hc0->mandatory;
             }
         }
 
@@ -461,10 +463,11 @@ ngx_stream_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
         }
 
         /* prefer configured params from the first HC of this upstream */
-        ref.interval = 5000;
-        ref.jitter   = 0;
-        ref.fails    = 1;
-        ref.passes   = 1;
+        ref.interval   = 5000;
+        ref.jitter     = 0;
+        ref.fails      = 1;
+        ref.passes     = 1;
+        ref.mandatory  = 0;
         hcs = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, usc);
         if (hcs && hcs->nelts > 0) {
             ngx_healthcheck_stream_hc_t *hc0 =
@@ -480,6 +483,7 @@ ngx_stream_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
                 if (hc0->passes) {
                     ref.passes = hc0->passes;
                 }
+                ref.mandatory = hc0->mandatory;
             }
         }
 

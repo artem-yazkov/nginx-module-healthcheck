@@ -58,11 +58,9 @@ typedef struct ngx_healthcheck_http_hc_s {
     ngx_uint_t    fails;
     ngx_uint_t    passes;
     ngx_uint_t    mandatory;
-    ngx_uint_t    persistent;
     ngx_uint_t    port;
     ngx_str_t     match_name;
     ngx_str_t     uri;
-    ngx_msec_t    keepalive;
 
     ngx_str_t                    *cf_file;
     ngx_uint_t                    cf_line;
@@ -144,7 +142,6 @@ typedef struct ngx_healthcheck_stream_hc_s {
     ngx_uint_t    fails;
     ngx_uint_t    passes;
     ngx_uint_t    mandatory;
-    ngx_uint_t    persistent;
     ngx_uint_t    port;
     ngx_str_t     match_name;
     ngx_str_t     upstream_name;

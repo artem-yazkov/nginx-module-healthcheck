@@ -75,9 +75,12 @@ typedef struct ngx_hc_peer_s {
  * The upstream pointer is NOT stored in shared memory (would dangle after
  * reload). It is available only inside the walk/add callbacks.
  *
- * interval / jitter / fails / passes come from the health_check directive
- * and are copied into the SHM peer on mark/add.  Zero means "use default"
- * (interval -> NGX_HC_DEFAULT_INTERVAL, fails/passes -> 1, jitter -> 0). */
+ * interval / jitter / fails / passes / mandatory come from the health_check
+ * directive and are copied into the SHM peer on mark/add.
+ * Zero interval means "use default" (NGX_HC_DEFAULT_INTERVAL);
+ * zero fails/passes -> 1; jitter -> 0.
+ * mandatory: if set, a newly created peer starts with down=1 (unavailable
+ * until it passes health checks); if unset, starts with down=0. */
 typedef struct {
     ngx_str_t            *name;
     struct sockaddr      *sockaddr;
@@ -87,6 +90,7 @@ typedef struct {
     ngx_msec_t            jitter;
     ngx_uint_t            fails;
     ngx_uint_t            passes;
+    ngx_uint_t            mandatory;
 } ngx_hc_peer_ref_t;
 
 typedef void (*ngx_hc_peer_cb_pt)(ngx_hc_peer_ref_t *peer_ref, void *data);

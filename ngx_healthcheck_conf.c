@@ -220,10 +220,8 @@ _hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
                     "        -> fails:            %ui             \n"
                     "        -> passes:           %ui             \n"
                     "        -> mandatory:        %ui             \n"
-                    "        -> persistent:       %ui             \n"
                     "        -> port:             %ui             \n"
                     "        -> uri:            \"%V\"            \n"
-                    "        -> keepalive:        %M              \n"
                     "        -> match:          \"%V\"            \n"
                     "        -> upstream:       \"%V\"            \n"
                     "        -> location:       \"%V\"            \n",
@@ -234,10 +232,8 @@ _hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
                     hc->fails,
                     hc->passes,
                     hc->mandatory,
-                    hc->persistent,
                     hc->port,
                    &hc->uri,
-                    hc->keepalive,
                     hc->match ? &hc->match->name : &((ngx_str_t) ngx_string("no match set")),
                    &hc->upstream->host,
                    &hc->clc->name);
@@ -263,14 +259,15 @@ _hc_http_add_peer(
         ngx_slab_pool_t  *pool = (ngx_slab_pool_t *) hmc->shm->shm.addr;
 
         ngx_hc_peer_ref_t ref = {
-            .name     = &us->host,
-            .sockaddr = peer->sockaddr,
-            .socklen  = peer->socklen,
-            .upstream = us,
-            .interval = 5000,
-            .jitter   = 0,
-            .fails    = 1,
-            .passes   = 1
+            .name      = &us->host,
+            .sockaddr  = peer->sockaddr,
+            .socklen   = peer->socklen,
+            .upstream  = us,
+            .interval  = 5000,
+            .jitter    = 0,
+            .fails     = 1,
+            .passes    = 1,
+            .mandatory = 0
         };
 
         if (hcs->nelts > 0) {
@@ -287,6 +284,7 @@ _hc_http_add_peer(
                 if (hc0->passes) {
                     ref.passes = hc0->passes;
                 }
+                ref.mandatory = hc0->mandatory;
             }
         }
 
@@ -625,9 +623,7 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         .passes     = 1,
         .uri        = ngx_string("/"),
         .mandatory  = 0,
-        .persistent = 0,
         .port       = NGX_CONF_UNSET_UINT,
-        .keepalive  = 0,
 
         .cf_file    = &cf->conf_file->file.name,
         .cf_line    =  cf->conf_file->line,
@@ -684,11 +680,6 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                 return "no value expected for \"mandatory\" directive";
             }
             hc->mandatory = 1;
-        } else if (!ngx_strcmp_ntchar(&key, "persistent")) {
-            if (val.len) {
-                return "no value expected for \"persistent\" directive";
-            }
-            hc->persistent = 1;
         } else if (!ngx_strcmp_ntchar(&key, "match")) {
             if (!val.len || ngx_strdup_ntchar(cf->pool, &hc->match_name, (char *)val.data) == NGX_ERROR) {
                 return "incorrect value/processing error for \"match\" directive";
@@ -708,10 +699,6 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                 hc->type = NGX_HEALTHCHECK_PROTO_GRPCS;
             } else {
                 return "incorrect value for \"type\" argument: should be http/https/grpc/grpcs on HTTP context";
-            }
-        } else if (!ngx_strcmp_ntchar(&key, "keepalive_time")) {
-            if (!val.len || (hc->keepalive = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
-                return "incorrect value for \"keepalive_time\" argument";
             }
         } else {
             static char errbuf[64];
@@ -1048,7 +1035,6 @@ _hc_stream_dbg_main(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
                     "        -> fails:            %ui             \n"
                     "        -> passes:           %ui             \n"
                     "        -> mandatory:        %ui             \n"
-                    "        -> persistent:       %ui             \n"
                     "        -> port:             %ui             \n"
                     "        -> match:          \"%V\"            \n"
                     "        -> upstream:       \"%V\"            \n",
@@ -1059,7 +1045,6 @@ _hc_stream_dbg_main(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
                     hc->fails,
                     hc->passes,
                     hc->mandatory,
-                    hc->persistent,
                     hc->port,
                     hc->match ? &hc->match->name : &((ngx_str_t) ngx_string("no match set")),
                    &hc->upstream->host);
@@ -1088,14 +1073,15 @@ _hc_stream_add_peer(
         ngx_slab_pool_t  *pool = (ngx_slab_pool_t *) hmc->shm->shm.addr;
 
         ngx_hc_peer_ref_t ref = {
-            .name     = &us->host,
-            .sockaddr = peer->sockaddr,
-            .socklen  = peer->socklen,
-            .upstream = us,
-            .interval = 5000,
-            .jitter   = 0,
-            .fails    = 1,
-            .passes   = 1
+            .name      = &us->host,
+            .sockaddr  = peer->sockaddr,
+            .socklen   = peer->socklen,
+            .upstream  = us,
+            .interval  = 5000,
+            .jitter    = 0,
+            .fails     = 1,
+            .passes    = 1,
+            .mandatory = 0
         };
 
         if (hcs->nelts > 0) {
@@ -1112,6 +1098,7 @@ _hc_stream_add_peer(
                 if (hc0->passes) {
                     ref.passes = hc0->passes;
                 }
+                ref.mandatory = hc0->mandatory;
             }
         }
 
@@ -1415,7 +1402,6 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
         .fails         = 1,
         .passes        = 1,
         .mandatory     = 0,
-        .persistent    = 0,
         .port          = NGX_CONF_UNSET_UINT,
 
         .match_name    = ngx_null_string,
@@ -1481,11 +1467,6 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
                 return "no value expected for \"mandatory\" directive";
             }
             hc->mandatory = 1;
-        } else if (!ngx_strcmp_ntchar(&key, "persistent")) {
-            if (val.len) {
-                return "no value expected for \"persistent\" directive";
-            }
-            hc->persistent = 1;
         } else if (!ngx_strcmp_ntchar(&key, "port")) {
             if (!val.len || (hc->port = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
                 return "incorrect value for \"port\" argument";
