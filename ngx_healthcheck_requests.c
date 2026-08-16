@@ -190,7 +190,7 @@ _req_on_write(ngx_event_t  *wev)
     ctx = c->data;
 
     if (wev->timedout) {
-        ngx_log_debug(NGX_LOG_ERR, wev->log, NGX_ETIMEDOUT,
+        ngx_log_debug(NGX_LOG_DEBUG_HTTP, wev->log, NGX_ETIMEDOUT,
                       "_req_on_write:: connect/send timeout to %V", &ctx->conn_name);
         _req_finalize(ctx, NGX_ETIMEDOUT);
         return;
@@ -264,7 +264,7 @@ _req_on_read(ngx_event_t  *rev)
 
     if (rev->timedout) {
         if (!ctx->recv_data || ctx->recv_data->last == ctx->recv_data->end) {
-            ngx_log_debug(NGX_LOG_ERR, rev->log, NGX_ETIMEDOUT,
+            ngx_log_debug(NGX_LOG_DEBUG_HTTP, rev->log, NGX_ETIMEDOUT,
                           "_req_on_read:: read timeout from %V", &ctx->conn_name);
             _req_finalize(ctx, NGX_ETIMEDOUT);
         } else {
@@ -642,7 +642,7 @@ _reqmng_tcp_on_complete(reqmng_ctx_t *ctx)
 static ngx_int_t
 _reqmng_http_on_complete_check_code(reqmng_ctx_t *ctx, ngx_str_t *version, ngx_str_t *code, ngx_str_t *reason)
 {
-    ngx_log_debug(NGX_LOG_ERR, ctx->log, 0,
+    ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
                   "_reqmng_http_on_complete_check_code:: version: \"%V\", code: \"%V\", reason: \"%V\"",
                   version, code, reason);
 
@@ -687,7 +687,7 @@ _reqmng_http_on_complete_check_code(reqmng_ctx_t *ctx, ngx_str_t *version, ngx_s
 static ngx_int_t
 _reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name, ngx_str_t *value)
 {
-    ngx_log_debug(NGX_LOG_ERR, ctx->log, 0,
+    ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
                  "_reqmng_http_on_complete_check_header:: header name: \"%V\", header value: \"%V\"",
                   name, value);
 
@@ -760,59 +760,63 @@ _reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name, ngx_st
 static ngx_int_t
 _reqmng_http_on_complete_check_body(reqmng_ctx_t *ctx, ngx_str_t *body)
 {
-    ngx_log_debug(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete_check_body:: \"%V\"", body);
+    ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0, "_reqmng_http_on_complete_check_body:: \"%V\"", body);
 
     if (!ctx->hc_http) {
         ctx->result = NGX_ERROR;
         return ctx->result;
     }
+
+    /* no match block, or match without body rules: body is irrelevant */
     if (!ctx->hc_http->match || ctx->hc_http->match->body_vals.nelts == 0) {
         return NGX_OK;
     }
 
-    ngx_array_t *vals    = &ctx->hc_http->match->body_vals;
-    ngx_array_t *vals_re = &ctx->hc_http->match->body_vals_re;
-    ngx_array_t *cmps    = &ctx->hc_http->match->body_cmp;
-    ngx_str_t    empty   = ngx_null_string;
-    ngx_str_t   *body_p  = (body && body->len) ? body : &empty;
+    {
+        ngx_array_t *vals    = &ctx->hc_http->match->body_vals;
+        ngx_array_t *vals_re = &ctx->hc_http->match->body_vals_re;
+        ngx_array_t *cmps    = &ctx->hc_http->match->body_cmp;
+        ngx_str_t    empty   = ngx_null_string;
+        ngx_str_t   *b       = (body && body->len) ? body : &empty;
 
-    for (ngx_uint_t in = 0; in < vals->nelts; in++) {
-        ngx_str_t   *val    = (ngx_str_t *)vals->elts + in;
-        ngx_regex_t *val_re = *((ngx_regex_t **)vals_re->elts + in);
-        ngx_uint_t  *cmp    = (ngx_uint_t *)cmps->elts + in;
+        for (ngx_uint_t in = 0; in < vals->nelts; in++) {
+            ngx_str_t   *val    = (ngx_str_t *)vals->elts + in;
+            ngx_regex_t *val_re = *((ngx_regex_t **)vals_re->elts + in);
+            ngx_uint_t  *cmp    = (ngx_uint_t *)cmps->elts + in;
 
-        if (*cmp == NGX_HEALTHCHECK_CMP_EQ) {
-            /* empty body cannot equal a non-empty expected value */
-            ctx->result = (body_p->len && ngx_healthcheck_strcasecmp_str(body_p, val) == 0)
-                          ? NGX_OK : NGX_ERROR;
-
-        } else if (*cmp == NGX_HEALTHCHECK_CMP_NE) {
-            /* empty body is not equal to expected -> success */
-            ctx->result = (!body_p->len || ngx_healthcheck_strcasecmp_str(body_p, val) != 0)
-                          ? NGX_OK : NGX_ERROR;
-
-        } else if (*cmp == NGX_HEALTHCHECK_CMP_LK) {
-            if (val_re == NULL || !body_p->len) {
-                ctx->result = NGX_ERROR;
-            } else {
-                ctx->result = ngx_regex_exec(val_re, body_p, NULL, 0) >= 0
+            if (*cmp == NGX_HEALTHCHECK_CMP_EQ) {
+                /* empty body cannot equal a non-empty expected value */
+                ctx->result = (b->len && ngx_healthcheck_strcasecmp_str(b, val) == 0)
                               ? NGX_OK : NGX_ERROR;
+
+            } else if (*cmp == NGX_HEALTHCHECK_CMP_NE) {
+                /* empty body is not equal to expected -> success */
+                ctx->result = (!b->len || ngx_healthcheck_strcasecmp_str(b, val) != 0)
+                              ? NGX_OK : NGX_ERROR;
+
+            } else if (*cmp == NGX_HEALTHCHECK_CMP_LK) {
+                if (val_re == NULL || !b->len) {
+                    ctx->result = NGX_ERROR;
+                } else {
+                    ctx->result = ngx_regex_exec(val_re, b, NULL, 0) >= 0
+                                  ? NGX_OK : NGX_ERROR;
+                }
+
+            } else if (*cmp == NGX_HEALTHCHECK_CMP_NL) {
+                /* empty body does not match pattern -> success */
+                if (val_re == NULL) {
+                    ctx->result = NGX_ERROR;
+                } else if (!b->len) {
+                    ctx->result = NGX_OK;
+                } else {
+                    ctx->result = ngx_regex_exec(val_re, b, NULL, 0)
+                                  == NGX_REGEX_NO_MATCHED ? NGX_OK : NGX_ERROR;
+                }
             }
 
-        } else if (*cmp == NGX_HEALTHCHECK_CMP_NL) {
-            /* empty body does not match pattern -> success */
-            if (val_re == NULL) {
-                ctx->result = NGX_ERROR;
-            } else if (!body_p->len) {
-                ctx->result = NGX_OK;
-            } else {
-                ctx->result = ngx_regex_exec(val_re, body_p, NULL, 0)
-                              == NGX_REGEX_NO_MATCHED ? NGX_OK : NGX_ERROR;
+            if (ctx->result != NGX_OK) {
+                return ctx->result;
             }
-        }
-
-        if (ctx->result != NGX_OK) {
-            return ctx->result;
         }
     }
 
@@ -870,14 +874,14 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
         }
         if (!tok) {
             size_t len = buf->last - buf->pos;
-            ngx_log_debug(NGX_LOG_ERR, ctx->log, 0,
+            ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
                           "_reqmng_http_on_complete:: unexpected HTTP response from \"%V\": \"%*s\"",
                           &ctx->conn_name, len, buf->pos);
             ctx->result = NGX_ERROR;
         }
         _reqmng_on_complete(ctx);
     } else {
-        ngx_log_debug(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete:: %V failed, result=%i",
+        ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0, "_reqmng_http_on_complete:: %V failed, result=%i",
                       &ctx->conn_name, ctx->result);
         _reqmng_on_complete(ctx);
     }
