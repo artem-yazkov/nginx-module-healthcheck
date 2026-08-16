@@ -773,51 +773,69 @@ _hc_http_directive_match_header(ngx_conf_t *cf, ngx_healthcheck_http_match_t *co
         rname = ngx_strdup_ntchar(cf->pool, hname, (char *)params[1].data);
         rval  = ngx_strdup_ntchar(cf->pool, hval, "");
         *hcmp = NGX_HEALTHCHECK_CMP_PE;
+        *hvre = NULL;
         return (rname == NGX_OK && rval == NGX_OK) ? NGX_CONF_OK : errmem;
     }
     if ((nelts == 3) && !ngx_strcmp_ntchar(&params[1], "!")) {
         rname = ngx_strdup_ntchar(cf->pool, hname, (char *)params[2].data);
         rval  = ngx_strdup_ntchar(cf->pool, hval, "");
         *hcmp = NGX_HEALTHCHECK_CMP_NP;
+        *hvre = NULL;
         return (rname == NGX_OK && rval == NGX_OK) ? NGX_CONF_OK : errmem;
     }
     if ((nelts == 4) && !ngx_strcmp_ntchar(&params[2], "=")) {
         rname = ngx_strdup_ntchar(cf->pool, hname, (char *)params[1].data);
         rval  = ngx_strdup_ntchar(cf->pool, hval,  (char *)params[3].data);
         *hcmp = NGX_HEALTHCHECK_CMP_EQ;
+        *hvre = NULL;
         return (rname == NGX_OK && rval == NGX_OK) ? NGX_CONF_OK : errmem;
     }
     if ((nelts == 4) && !ngx_strcmp_ntchar(&params[2], "!=")) {
         rname = ngx_strdup_ntchar(cf->pool, hname, (char *)params[1].data);
         rval  = ngx_strdup_ntchar(cf->pool, hval,  (char *)params[3].data);
         *hcmp = NGX_HEALTHCHECK_CMP_NE;
+        *hvre = NULL;
         return (rname == NGX_OK && rval == NGX_OK) ? NGX_CONF_OK : errmem;
     }
     if ((nelts == 4) && !ngx_strcmp_ntchar(&params[2], "~")) {
         rname = ngx_strdup_ntchar(cf->pool, hname, (char *)params[1].data);
         rval  = ngx_strdup_ntchar(cf->pool, hval,  (char *)params[3].data);
         *hcmp = NGX_HEALTHCHECK_CMP_LK;
-        return (rname == NGX_OK && rval == NGX_OK) ? NGX_CONF_OK : errmem;
+        if (rname != NGX_OK || rval != NGX_OK) {
+            return errmem;
+        }
+        {
+            ngx_regex_compile_t rc = (ngx_regex_compile_t) {
+                .pool = cf->pool,
+                .options = NGX_REGEX_CASELESS,
+                .pattern = (ngx_str_t) { .len = hval->len, .data = hval->data }
+            };
+            if (ngx_regex_compile(&rc) != NGX_OK) {
+                return "can't interpret \"header\" value as regex pattern";
+            }
+            *hvre = rc.regex;
+        }
+        return NGX_CONF_OK;
     }
     if ((nelts == 4) && !ngx_strcmp_ntchar(&params[2], "!~")) {
         rname = ngx_strdup_ntchar(cf->pool, hname, (char *)params[1].data);
         rval  = ngx_strdup_ntchar(cf->pool, hval,  (char *)params[3].data);
         *hcmp = NGX_HEALTHCHECK_CMP_NL;
-        return (rname == NGX_OK && rval == NGX_OK) ? NGX_CONF_OK : errmem;
-    }
-
-    if ((*hcmp == NGX_HEALTHCHECK_CMP_LK) || (*hcmp == NGX_HEALTHCHECK_CMP_NL)) {
-        ngx_regex_compile_t rc = (ngx_regex_compile_t) {
-            .pool = cf->pool,
-            .options = NGX_REGEX_CASELESS,
-            .pattern = (ngx_str_t) { .len = hval->len, .data = hval->data }
-        };
-        if (ngx_regex_compile(&rc) != NGX_OK) {
-            return "can't interpret \"expect\" as regex pattern";
+        if (rname != NGX_OK || rval != NGX_OK) {
+            return errmem;
         }
-        *hvre = rc.regex;
-    } else {
-        *hvre = NULL;
+        {
+            ngx_regex_compile_t rc = (ngx_regex_compile_t) {
+                .pool = cf->pool,
+                .options = NGX_REGEX_CASELESS,
+                .pattern = (ngx_str_t) { .len = hval->len, .data = hval->data }
+            };
+            if (ngx_regex_compile(&rc) != NGX_OK) {
+                return "can't interpret \"header\" value as regex pattern";
+            }
+            *hvre = rc.regex;
+        }
+        return NGX_CONF_OK;
     }
 
     return "unexpected arguments for \"header\" directive";
@@ -841,36 +859,52 @@ _hc_http_directive_match_body(ngx_conf_t *cf, ngx_healthcheck_http_match_t *conf
     if ((nelts == 3) && !ngx_strcmp_ntchar(&params[1], "=")) {
         rval = ngx_strdup_ntchar(cf->pool, bval, (char *)params[2].data);
         *bcmp = NGX_HEALTHCHECK_CMP_EQ;
+        *bvre = NULL;
         return (rval == NGX_OK) ? NGX_CONF_OK : errmem;
     }
     if ((nelts == 3) && !ngx_strcmp_ntchar(&params[1], "!=")) {
         rval = ngx_strdup_ntchar(cf->pool, bval, (char *)params[2].data);
         *bcmp = NGX_HEALTHCHECK_CMP_NE;
+        *bvre = NULL;
         return (rval == NGX_OK) ? NGX_CONF_OK : errmem;
     }
     if ((nelts == 3) && !ngx_strcmp_ntchar(&params[1], "~")) {
         rval = ngx_strdup_ntchar(cf->pool, bval, (char *)params[2].data);
         *bcmp = NGX_HEALTHCHECK_CMP_LK;
-        return (rval == NGX_OK) ? NGX_CONF_OK : errmem;
+        if (rval != NGX_OK) {
+            return errmem;
+        }
+        {
+            ngx_regex_compile_t rc = (ngx_regex_compile_t) {
+                .pool = cf->pool,
+                .options = NGX_REGEX_CASELESS,
+                .pattern = (ngx_str_t) { .len = bval->len, .data = bval->data }
+            };
+            if (ngx_regex_compile(&rc) != NGX_OK) {
+                return "can't interpret \"body\" value as regex pattern";
+            }
+            *bvre = rc.regex;
+        }
+        return NGX_CONF_OK;
     }
     if ((nelts == 3) && !ngx_strcmp_ntchar(&params[1], "!~")) {
         rval = ngx_strdup_ntchar(cf->pool, bval, (char *)params[2].data);
         *bcmp = NGX_HEALTHCHECK_CMP_NL;
-        return (rval == NGX_OK) ? NGX_CONF_OK : errmem;
-    }
-
-    if ((*bcmp == NGX_HEALTHCHECK_CMP_LK) || (*bcmp == NGX_HEALTHCHECK_CMP_NL)) {
-        ngx_regex_compile_t rc = (ngx_regex_compile_t) {
-            .pool = cf->pool,
-            .options = NGX_REGEX_CASELESS,
-            .pattern = (ngx_str_t) { .len = bval->len, .data = bval->data }
-        };
-        if (ngx_regex_compile(&rc) != NGX_OK) {
-            return "can't interpret \"expect\" as regex pattern";
+        if (rval != NGX_OK) {
+            return errmem;
         }
-        *bvre = rc.regex;
-    } else {
-        *bvre = NULL;
+        {
+            ngx_regex_compile_t rc = (ngx_regex_compile_t) {
+                .pool = cf->pool,
+                .options = NGX_REGEX_CASELESS,
+                .pattern = (ngx_str_t) { .len = bval->len, .data = bval->data }
+            };
+            if (ngx_regex_compile(&rc) != NGX_OK) {
+                return "can't interpret \"body\" value as regex pattern";
+            }
+            *bvre = rc.regex;
+        }
+        return NGX_CONF_OK;
     }
 
     return "unexpected arguments for \"body\" directive";
@@ -1575,7 +1609,7 @@ _hc_stream_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     if (!match) {
         return "memory allocation error at \"match\" directive handler";
     }
-    ngx_memzero(match, sizeof(ngx_healthcheck_http_match_t));
+    ngx_memzero(match, sizeof(ngx_healthcheck_stream_match_t));
     ngx_strdup_ntchar(cf->pool, &match->name, (char *)(((ngx_str_t *)cf->args->elts)[1]).data);
 
     ngx_array_init(&match->expect,     cf->pool, 16, sizeof(ngx_str_t));

@@ -697,30 +697,60 @@ _reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name, ngx_st
     }
     if (!ctx->hc_http->match) {
         return NGX_OK;
-    } else {
-        ngx_array_t *names   = &ctx->hc_http->match->head_names;
-        ngx_array_t *vals    = &ctx->hc_http->match->head_vals;
-        ngx_array_t *vals_re = &ctx->hc_http->match->head_vals_re;
-        ngx_array_t *cmps    = &ctx->hc_http->match->head_cmp;
+    }
 
-        for (ngx_uint_t in = 0; in < names->nelts; in++) {
-            ngx_str_t   *val    = (ngx_str_t *)vals->elts + in;
-            ngx_regex_t *val_re = *((ngx_regex_t **)vals_re->elts + in);
-            ngx_uint_t  *cmp    = (ngx_uint_t *)cmps->elts + in;
+    ngx_array_t *names   = &ctx->hc_http->match->head_names;
+    ngx_array_t *vals    = &ctx->hc_http->match->head_vals;
+    ngx_array_t *vals_re = &ctx->hc_http->match->head_vals_re;
+    ngx_array_t *cmps    = &ctx->hc_http->match->head_cmp;
 
-            if (*cmp == NGX_HEALTHCHECK_CMP_EQ) {
-                ctx->result = ngx_healthcheck_strcasecmp_str(value, val) == 0 ? NGX_OK : NGX_ERROR;
+    for (ngx_uint_t in = 0; in < names->nelts; in++) {
+        ngx_str_t   *rname  = (ngx_str_t *)names->elts + in;
+        ngx_str_t   *val    = (ngx_str_t *)vals->elts + in;
+        ngx_regex_t *val_re = *((ngx_regex_t **)vals_re->elts + in);
+        ngx_uint_t  *cmp    = (ngx_uint_t *)cmps->elts + in;
 
-            } else if (*cmp == NGX_HEALTHCHECK_CMP_NE) {
-                ctx->result = ngx_healthcheck_strcasecmp_str(value, val) != 0 ? NGX_OK : NGX_ERROR;
+        /* only rules for this header name apply */
+        if (ngx_healthcheck_strcasecmp_str(name, rname) != 0) {
+            continue;
+        }
 
-            } else if (*cmp == NGX_HEALTHCHECK_CMP_LK) {
-                ctx->result = ngx_regex_exec(val_re, value, NULL, 0) >= 0 ? NGX_OK : NGX_ERROR;
+        if (*cmp == NGX_HEALTHCHECK_CMP_PE) {
+            /* present: seeing the header is enough */
+            ctx->result = NGX_OK;
 
-            } else if (*cmp == NGX_HEALTHCHECK_CMP_NL) {
-                ctx->result = ngx_regex_exec(val_re, value, NULL, 0) == NGX_REGEX_NO_MATCHED ?
-                        NGX_OK : NGX_ERROR;
+        } else if (*cmp == NGX_HEALTHCHECK_CMP_NP) {
+            /* not present: header appeared -> fail */
+            ctx->result = NGX_ERROR;
+            return ctx->result;
+
+        } else if (*cmp == NGX_HEALTHCHECK_CMP_EQ) {
+            ctx->result = ngx_healthcheck_strcasecmp_str(value, val) == 0
+                          ? NGX_OK : NGX_ERROR;
+
+        } else if (*cmp == NGX_HEALTHCHECK_CMP_NE) {
+            ctx->result = ngx_healthcheck_strcasecmp_str(value, val) != 0
+                          ? NGX_OK : NGX_ERROR;
+
+        } else if (*cmp == NGX_HEALTHCHECK_CMP_LK) {
+            if (val_re == NULL) {
+                ctx->result = NGX_ERROR;
+            } else {
+                ctx->result = ngx_regex_exec(val_re, value, NULL, 0) >= 0
+                              ? NGX_OK : NGX_ERROR;
             }
+
+        } else if (*cmp == NGX_HEALTHCHECK_CMP_NL) {
+            if (val_re == NULL) {
+                ctx->result = NGX_ERROR;
+            } else {
+                ctx->result = ngx_regex_exec(val_re, value, NULL, 0)
+                              == NGX_REGEX_NO_MATCHED ? NGX_OK : NGX_ERROR;
+            }
+        }
+
+        if (ctx->result != NGX_OK) {
+            return ctx->result;
         }
     }
 
@@ -732,35 +762,57 @@ _reqmng_http_on_complete_check_body(reqmng_ctx_t *ctx, ngx_str_t *body)
 {
     ngx_log_debug(NGX_LOG_ERR, ctx->log, 0, "_reqmng_http_on_complete_check_body:: \"%V\"", body);
 
-    if (!ctx->hc_http || !body || !body->len) {
+    if (!ctx->hc_http) {
         ctx->result = NGX_ERROR;
         return ctx->result;
     }
-    if (!ctx->hc_http->match) {
+    if (!ctx->hc_http->match || ctx->hc_http->match->body_vals.nelts == 0) {
         return NGX_OK;
-    } else {
-        ngx_array_t *vals    = &ctx->hc_http->match->body_vals;
-        ngx_array_t *vals_re = &ctx->hc_http->match->body_vals_re;
-        ngx_array_t *cmps    = &ctx->hc_http->match->body_cmp;
+    }
 
-        for (ngx_uint_t in = 0; in < vals->nelts; in++) {
-            ngx_str_t   *val    = (ngx_str_t *)vals->elts + in;
-            ngx_regex_t *val_re = *((ngx_regex_t **)vals_re->elts + in);
-            ngx_uint_t  *cmp    = (ngx_uint_t *)cmps->elts + in;
+    ngx_array_t *vals    = &ctx->hc_http->match->body_vals;
+    ngx_array_t *vals_re = &ctx->hc_http->match->body_vals_re;
+    ngx_array_t *cmps    = &ctx->hc_http->match->body_cmp;
+    ngx_str_t    empty   = ngx_null_string;
+    ngx_str_t   *body_p  = (body && body->len) ? body : &empty;
 
-            if (*cmp == NGX_HEALTHCHECK_CMP_EQ) {
-                ctx->result = ngx_healthcheck_strcasecmp_str(body, val) == 0 ? NGX_OK : NGX_ERROR;
+    for (ngx_uint_t in = 0; in < vals->nelts; in++) {
+        ngx_str_t   *val    = (ngx_str_t *)vals->elts + in;
+        ngx_regex_t *val_re = *((ngx_regex_t **)vals_re->elts + in);
+        ngx_uint_t  *cmp    = (ngx_uint_t *)cmps->elts + in;
 
-            } else if (*cmp == NGX_HEALTHCHECK_CMP_NE) {
-                ctx->result = ngx_healthcheck_strcasecmp_str(body, val) != 0 ? NGX_OK : NGX_ERROR;
+        if (*cmp == NGX_HEALTHCHECK_CMP_EQ) {
+            /* empty body cannot equal a non-empty expected value */
+            ctx->result = (body_p->len && ngx_healthcheck_strcasecmp_str(body_p, val) == 0)
+                          ? NGX_OK : NGX_ERROR;
 
-            } else if (*cmp == NGX_HEALTHCHECK_CMP_LK) {
-                ctx->result = ngx_regex_exec(val_re, body, NULL, 0) >= 0 ? NGX_OK : NGX_ERROR;
+        } else if (*cmp == NGX_HEALTHCHECK_CMP_NE) {
+            /* empty body is not equal to expected -> success */
+            ctx->result = (!body_p->len || ngx_healthcheck_strcasecmp_str(body_p, val) != 0)
+                          ? NGX_OK : NGX_ERROR;
 
-            } else if (*cmp == NGX_HEALTHCHECK_CMP_NL) {
-                ctx->result = ngx_regex_exec(val_re, body, NULL, 0) == NGX_REGEX_NO_MATCHED ?
-                        NGX_OK : NGX_ERROR;
+        } else if (*cmp == NGX_HEALTHCHECK_CMP_LK) {
+            if (val_re == NULL || !body_p->len) {
+                ctx->result = NGX_ERROR;
+            } else {
+                ctx->result = ngx_regex_exec(val_re, body_p, NULL, 0) >= 0
+                              ? NGX_OK : NGX_ERROR;
             }
+
+        } else if (*cmp == NGX_HEALTHCHECK_CMP_NL) {
+            /* empty body does not match pattern -> success */
+            if (val_re == NULL) {
+                ctx->result = NGX_ERROR;
+            } else if (!body_p->len) {
+                ctx->result = NGX_OK;
+            } else {
+                ctx->result = ngx_regex_exec(val_re, body_p, NULL, 0)
+                              == NGX_REGEX_NO_MATCHED ? NGX_OK : NGX_ERROR;
+            }
+        }
+
+        if (ctx->result != NGX_OK) {
+            return ctx->result;
         }
     }
 
