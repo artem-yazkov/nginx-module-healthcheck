@@ -78,20 +78,6 @@ typedef struct ngx_healthcheck_http_loc_s {
 
 #if (NGX_HEALTHCHECK_STRESS)
 
-/*
- * Process-local stress-test configuration and runtime state.
- * Enabled only when the module is built with -DNGX_HEALTHCHECK_STRESS
- * and the "health_check_stress" directive is present in the config.
- *
- * peers     - how many fake peers to inject on each walk
- * delay     - stub probe timer duration in on_healthcheck (msec)
- * overlap   - percent (0..100) of new batch that reuses previous peers
- * interval  - interval written into each peer_ref / peer object
- *
- * next_idx  - next sequential address index (1 -> 127.0.0.1, ...)
- * prev_idxs - indices emitted on the previous walk (for overlap)
- * prev_count- number of valid entries in prev_idxs
- */
 typedef struct {
     ngx_uint_t    peers;
     ngx_msec_t    delay;
@@ -183,13 +169,6 @@ ngx_healthcheck_uphc_insert(ngx_pool_t *pool, ngx_rbtree_t *tree, void *upstream
 ngx_array_t *
 ngx_healthcheck_uphc_lookup(ngx_rbtree_t *tree, void *upstream);
 
-/*
- * Lookup HCs by upstream host name (process-local tree).
- * Used from on_healthcheck where the SHM peer has no valid upstream
- * pointer (process-local pointers must not be stored in SHM).
- * is_http != 0 -> treat keys as ngx_http_upstream_srv_conf_t*,
- * otherwise as ngx_stream_upstream_srv_conf_t*.
- */
 ngx_array_t *
 ngx_healthcheck_uphc_lookup_by_name(ngx_rbtree_t *tree, ngx_str_t *name,
                                     ngx_uint_t is_http);
