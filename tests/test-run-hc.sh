@@ -1,0 +1,897 @@
+#!/usr/bin/env bash
+#
+# test-run-hc.sh
+# Starts back-server + nginx with health-check test configs,
+# then walks through HTTP scenarios (curl) and STREAM scenarios (nc)
+# and verifies whether the peer is reachable (UP) or not (DOWN).
+# Aborts immediately if the nginx worker process crashes.
+#
+# Requirements:
+#   - python3
+#   - nginx built with ngx_healthcheck module (HTTP + STREAM)
+#   - curl, nc (netcat-openbsd or nmap-ncat)
+#   - permission to bind ports > 1024
+#
+# Usage:
+#   chmod +x test-run-hc.sh
+#   ./test-run-hc.sh
+#
+# Optional environment variables:
+#   NGINX_BIN         - path to nginx binary (default "nginx")
+#   NGINX_PREFIX      - nginx -p prefix for relative load_module and log paths
+#                       (default: directory of NGINX_BIN)
+#   BACK_SERVER       - path to back-server.py (default: next to this script)
+#   WAIT_SEC          - seconds to wait after nginx start for HC to run (default 5)
+#   BACK_SERVER_QUIET - if 1/true/yes, suppress back-server.py stdout/stderr
+#                       (default: 1 - quiet; set 0 to show backend output)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NGINX_BIN="${NGINX_BIN:-nginx}"
+
+# Resolve NGINX_BIN to an absolute path when possible, then default prefix to
+# the directory that contains the binary (load_module *.so looks next to it).
+if [[ "$NGINX_BIN" == */* ]]; then
+    _nginx_bin_dir="$(cd "$(dirname "$NGINX_BIN")" && pwd)"
+    NGINX_BIN="${_nginx_bin_dir}/$(basename "$NGINX_BIN")"
+else
+    _nginx_resolved="$(command -v "$NGINX_BIN" 2>/dev/null || true)"
+    if [[ -n "$_nginx_resolved" ]]; then
+        NGINX_BIN="$_nginx_resolved"
+        _nginx_bin_dir="$(cd "$(dirname "$NGINX_BIN")" && pwd)"
+    else
+        _nginx_bin_dir="$(pwd)"
+    fi
+fi
+NGINX_PREFIX="${NGINX_PREFIX:-$_nginx_bin_dir}"
+
+BACK_SERVER="${BACK_SERVER:-$SCRIPT_DIR/back-server.py}"
+BACK_CONF="$SCRIPT_DIR/test-back-server-hc.conf"
+NGINX_CONF="$SCRIPT_DIR/test-nginx-hc.conf"
+WAIT_SEC="${WAIT_SEC:-5}"
+BACK_SERVER_QUIET="${BACK_SERVER_QUIET:-1}"
+ERROR_LOG="${NGINX_PREFIX}/test-nginx-error.log"
+BACK_SERVER_LOG="/tmp/test-back-server-hc.log"
+
+NGINX_PID_FILE="${NGINX_PREFIX}/test-nginx.pid"
+BACK_PID=""
+NGINX_PID=""
+
+pass_cnt=0
+fail_cnt=0
+
+cleanup() {
+    echo ""
+    echo "=== Cleanup ==="
+    if [[ -n "$BACK_PID" ]] && kill -0 "$BACK_PID" 2>/dev/null; then
+        kill "$BACK_PID" 2>/dev/null || true
+        wait "$BACK_PID" 2>/dev/null || true
+        echo "back-server stopped"
+    fi
+    if [[ -f "$NGINX_PID_FILE" ]]; then
+        local pid
+        pid=$(cat "$NGINX_PID_FILE" 2>/dev/null || true)
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            echo "nginx stopped (pid $pid)"
+        fi
+        rm -f "$NGINX_PID_FILE"
+    elif [[ -n "$NGINX_PID" ]] && kill -0 "$NGINX_PID" 2>/dev/null; then
+        kill "$NGINX_PID" 2>/dev/null || true
+        wait "$NGINX_PID" 2>/dev/null || true
+        echo "nginx stopped (pid $NGINX_PID)"
+    fi
+}
+trap cleanup EXIT
+
+log_ok()   { echo "[PASS] $1"; ((pass_cnt++)) || true; }
+log_fail() { echo "[FAIL] $1"; ((fail_cnt++)) || true; }
+log_info() { echo "[INFO] $1"; }
+
+# Abort if nginx master or worker has crashed
+check_nginx_alive() {
+    local label="${1:-}"
+
+    # Master process must still be running
+    if [[ -z "$NGINX_PID" ]] || ! kill -0 "$NGINX_PID" 2>/dev/null; then
+        echo ""
+        echo "[ABORT] nginx master process is dead${label:+ after $label}"
+        if [[ -f "$ERROR_LOG" ]]; then
+            echo "----- last 40 lines of $ERROR_LOG -----"
+            tail -40 "$ERROR_LOG" || true
+        fi
+        exit 2
+    fi
+
+    # Look for worker crash signatures in the error log
+    if [[ -f "$ERROR_LOG" ]]; then
+        if grep -E -q 'worker process [0-9]+ exited (on signal|with code)|segfault|SIGSEGV|SIGABRT|core dumped' "$ERROR_LOG" 2>/dev/null; then
+            echo ""
+            echo "[ABORT] nginx worker crash detected${label:+ after $label}"
+            echo "----- matching log lines -----"
+            grep -E 'worker process [0-9]+ exited (on signal|with code)|segfault|SIGSEGV|SIGABRT|core dumped' "$ERROR_LOG" || true
+            echo "----- last 40 lines of $ERROR_LOG -----"
+            tail -40 "$ERROR_LOG" || true
+            exit 2
+        fi
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Start backend
+# ---------------------------------------------------------------------------
+start_back_server() {
+    log_info "Starting back-server.py with $BACK_CONF ..."
+    if [[ ! -f "$BACK_SERVER" ]]; then
+        echo "ERROR: back-server.py not found at $BACK_SERVER"
+        exit 1
+    fi
+    if [[ ! -f "$BACK_CONF" ]]; then
+        echo "ERROR: $BACK_CONF not found"
+        exit 1
+    fi
+    # Truncate previous error log so crash detection starts clean
+    : > "$ERROR_LOG"
+
+    case "${BACK_SERVER_QUIET,,}" in
+        1|true|yes|on)
+            : > "$BACK_SERVER_LOG"
+            log_info "back-server output suppressed (log: $BACK_SERVER_LOG)"
+            python3 "$BACK_SERVER" "$BACK_CONF" >"$BACK_SERVER_LOG" 2>&1 &
+            ;;
+        *)
+            python3 "$BACK_SERVER" "$BACK_CONF" &
+            ;;
+    esac
+    BACK_PID=$!
+    sleep 1
+    if ! kill -0 "$BACK_PID" 2>/dev/null; then
+        echo "ERROR: back-server failed to start"
+        if [[ -f "$BACK_SERVER_LOG" ]]; then
+            echo "--- back-server log ---"
+            cat "$BACK_SERVER_LOG" || true
+        fi
+        exit 1
+    fi
+    log_info "back-server pid=$BACK_PID"
+}
+
+# ---------------------------------------------------------------------------
+# Start nginx
+# ---------------------------------------------------------------------------
+start_nginx() {
+    log_info "Starting nginx with $NGINX_CONF (prefix=$NGINX_PREFIX) ..."
+    if [[ ! -f "$NGINX_CONF" ]]; then
+        echo "ERROR: $NGINX_CONF not found"
+        exit 1
+    fi
+    # -p: relative load_module / log paths from NGINX_PREFIX (dir of NGINX_BIN)
+    # -e: set error log BEFORE config parse (overrides default PREFIX/logs/error.log).
+    #     -g "error_log ..." is too late for that early open.
+    # mkdir logs: fallback for nginx builds without -e
+    mkdir -p "$NGINX_PREFIX/logs"
+    : > "$ERROR_LOG"
+    if ! "$NGINX_BIN" -t -e "$ERROR_LOG" -p "$NGINX_PREFIX" -c "$NGINX_CONF"             -g "daemon off;" 2>"${NGINX_PREFIX}/test-nginx-t.log"; then
+        echo "ERROR: nginx -t failed:"
+        cat "${NGINX_PREFIX}/test-nginx-t.log"
+        exit 1
+    fi
+    "$NGINX_BIN" -e "$ERROR_LOG" -p "$NGINX_PREFIX" -c "$NGINX_CONF"             -g "daemon off;" &
+    NGINX_PID=$!
+    sleep 1
+    if ! kill -0 "$NGINX_PID" 2>/dev/null; then
+        echo "ERROR: nginx failed to start"
+        cat "$ERROR_LOG" 2>/dev/null || true
+        exit 1
+    fi
+    log_info "nginx pid=$NGINX_PID (also in $NGINX_PID_FILE)"
+    check_nginx_alive "startup"
+}
+
+# ---------------------------------------------------------------------------
+# HTTP helpers
+# ---------------------------------------------------------------------------
+# Expect peer UP -> curl returns 2xx and body contains marker (if given)
+http_expect_up() {
+    local name="$1"
+    local path="$2"
+    local marker="${3:-}"
+    local code body
+
+    check_nginx_alive "$name"
+
+    code=$(curl -s -o /tmp/hc-http-body -w "%{http_code}" --max-time 3 "http://127.0.0.1:18080${path}" || echo "000")
+    body=$(cat /tmp/hc-http-body 2>/dev/null || true)
+
+    if [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
+        if [[ -n "$marker" && "$body" != *"$marker"* ]]; then
+            log_fail "$name (expected UP, got code=$code but body missing marker '$marker')"
+            echo "       body: $body"
+            return
+        fi
+        log_ok "$name (UP, code=$code)"
+    else
+        log_fail "$name (expected UP, got code=$code)"
+        echo "       body: $body"
+    fi
+}
+
+# Expect peer DOWN -> nginx returns 502/503 (no live peers)
+http_expect_down() {
+    local name="$1"
+    local path="$2"
+    local code
+
+    check_nginx_alive "$name"
+
+    code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://127.0.0.1:18080${path}" || echo "000")
+
+    if [[ "$code" == "502" || "$code" == "503" ]]; then
+        log_ok "$name (DOWN, code=$code)"
+    else
+        log_fail "$name (expected DOWN/502, got code=$code)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# gRPC helpers - assert peer state via /hc-report (proxy_pass is not gRPC)
+# Report line example:
+#   127.0.0.1:18131  upstream=u_g01  status=free  down=0  refs=...
+# ---------------------------------------------------------------------------
+peer_report_down() {
+    local port="$1"
+    local report line
+    # HTTP SHM first, then STREAM SHM (nc :18081)
+    report=$(curl -s --max-time 3 "http://127.0.0.1:18080/hc-report" 2>/dev/null || true)
+    line=$(echo "$report" | grep -E ":${port}([[:space:]]|$)" | head -1 || true)
+    if [[ -z "$line" ]]; then
+        report=$(nc -w 2 127.0.0.1 18081 2>/dev/null || true)
+        line=$(echo "$report" | grep -E ":${port}([[:space:]]|$)" | head -1 || true)
+    fi
+    if [[ -z "$line" ]]; then
+        echo "missing"
+        return
+    fi
+    if echo "$line" | grep -qE 'down=1([^0-9]|$)'; then
+        echo "1"
+    elif echo "$line" | grep -qE 'down=0([^0-9]|$)'; then
+        echo "0"
+    else
+        echo "unknown"
+    fi
+}
+
+# Wait until peer appears in report (down is 0 or 1), or give up.
+# Does NOT wait for a particular down value - avoids racing past probes.
+peer_wait_present() {
+    local port="$1"
+    local tries="${2:-15}"
+    local i down
+    for ((i = 0; i < tries; i++)); do
+        down=$(peer_report_down "$port")
+        if [[ "$down" == "0" || "$down" == "1" ]]; then
+            echo "$down"
+            return
+        fi
+        sleep 0.1
+    done
+    echo "$down"
+}
+
+# Instant assert (after peer is present). Optional 3rd arg: max tries for presence only.
+peer_expect_up() {
+    local name="$1"
+    local port="$2"
+    local down
+
+    check_nginx_alive "$name"
+    down=$(peer_wait_present "$port")
+    if [[ "$down" == "0" ]]; then
+        log_ok "$name (UP, report down=0 port=$port)"
+    else
+        log_fail "$name (expected UP/down=0, got down=$down port=$port)"
+    fi
+}
+
+peer_expect_down() {
+    local name="$1"
+    local port="$2"
+    local down
+
+    check_nginx_alive "$name"
+    down=$(peer_wait_present "$port")
+    if [[ "$down" == "1" ]]; then
+        log_ok "$name (DOWN, report down=1 port=$port)"
+    else
+        log_fail "$name (expected DOWN/down=1, got down=$down port=$port)"
+    fi
+}
+
+
+# ---------------------------------------------------------------------------
+# back-server control API (POST http://127.0.0.1:19999/set)
+# ---------------------------------------------------------------------------
+CONTROL_URL="http://127.0.0.1:19999"
+
+backend_set() {
+    local port="$1"
+    local code="$2"
+    local body="${3:-}"
+    local payload
+    if [[ -n "$body" ]]; then
+        payload=$(printf '{"port":%s,"response_code":%s,"response_body":"%s"}' "$port" "$code" "$body")
+    else
+        payload=$(printf '{"port":%s,"response_code":%s}' "$port" "$code")
+    fi
+    if ! curl -s -S --max-time 2 -X POST -H "Content-Type: application/json" \
+            -d "$payload" "$CONTROL_URL/set" >/tmp/hc-backend-set.json; then
+        log_fail "backend_set port=$port code=$code (control API unreachable)"
+        return 1
+    fi
+    if ! grep -q '"ok": true\|"ok":true' /tmp/hc-backend-set.json 2>/dev/null; then
+        log_fail "backend_set port=$port code=$code (bad response: $(cat /tmp/hc-backend-set.json))"
+        return 1
+    fi
+    return 0
+}
+
+# Poll report until down matches expect, or timeout (seconds).
+wait_peer_state() {
+    local port="$1"
+    local expect="$2"
+    local timeout="${3:-10}"
+    local start now down
+    start=$(date +%s)
+    while true; do
+        down=$(peer_report_down "$port")
+        if [[ "$down" == "$expect" ]]; then
+            echo "$down"
+            return 0
+        fi
+        now=$(date +%s)
+        if (( now - start >= timeout )); then
+            echo "$down"
+            return 1
+        fi
+        sleep 0.3
+    done
+}
+
+
+# Extract a field=value from HTTP or STREAM SHM report line for a peer port.
+# Usage: peer_report_field <port> <field> [http|stream]
+# field examples: down, jitter|jit, interval|int
+# Compact report uses short names (int=, jit=, f=, p=); accept both.
+peer_report_field() {
+    local port="$1"
+    local field="$2"
+    local which="${3:-http}"
+    local report line aliases a val
+    if [[ "$which" == "stream" ]]; then
+        report=$(nc -w 2 127.0.0.1 18081 2>/dev/null || true)
+    else
+        report=$(curl -s --max-time 3 "http://127.0.0.1:18080/hc-report" 2>/dev/null || true)
+    fi
+    line=$(echo "$report" | grep -E ":${port}([[:space:]]|$)" | head -1 || true)
+    if [[ -z "$line" ]]; then
+        echo "missing"
+        return
+    fi
+    case "$field" in
+        interval) aliases="interval int" ;;
+        jitter)   aliases="jitter jit" ;;
+        fails)    aliases="fails f" ;;
+        passes)   aliases="passes p" ;;
+        *)        aliases="$field" ;;
+    esac
+    for a in $aliases; do
+        val=$(echo "$line" | grep -oE "${a}=[0-9]+" | head -1 | cut -d= -f2 || true)
+        if [[ -n "$val" ]]; then
+            echo "$val"
+            return
+        fi
+    done
+    echo "unknown"
+}
+
+backend_get_count() {
+    local port="$1"
+    local json
+    json=$(curl -s --max-time 2 "$CONTROL_URL/get?port=$port" 2>/dev/null || echo '{}')
+    echo "$json" | grep -oE '"request_count":[[:space:]]*[0-9]+' | head -1 | grep -oE '[0-9]+$' || echo "0"
+}
+
+backend_reset_count() {
+    local port="$1"
+    curl -s -S --max-time 2 -X POST -H "Content-Type: application/json" \
+        -d "{\"port\":$port,\"request_count\":0}" "$CONTROL_URL/set" >/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# STREAM helpers
+# ---------------------------------------------------------------------------
+stream_tcp_expect_up() {
+    local name="$1"
+    local port="$2"
+    local marker="$3"
+    local out
+
+    check_nginx_alive "$name"
+
+    out=$(echo "ping" | nc -w 2 127.0.0.1 "$port" 2>/dev/null || true)
+    if [[ "$out" == *"$marker"* ]]; then
+        log_ok "$name (UP, got expected response)"
+    else
+        log_fail "$name (expected UP, response missing marker '$marker')"
+        echo "       response: '$out'"
+    fi
+}
+
+stream_tcp_expect_down() {
+    local name="$1"
+    local port="$2"
+    local marker="$3"
+    local out
+
+    check_nginx_alive "$name"
+
+    out=$(echo "ping" | nc -w 2 127.0.0.1 "$port" 2>/dev/null || true)
+    if [[ "$out" == *"$marker"* ]]; then
+        log_fail "$name (expected DOWN, but got response with marker)"
+        echo "       response: '$out'"
+    else
+        log_ok "$name (DOWN, no successful response)"
+    fi
+}
+
+stream_udp_expect_up() {
+    local name="$1"
+    local port="$2"
+    local marker="$3"
+    local out
+
+    check_nginx_alive "$name"
+
+    out=$(echo "ping" | nc -u -w 2 127.0.0.1 "$port" 2>/dev/null || true)
+    if [[ "$out" == *"$marker"* ]]; then
+        log_ok "$name (UP, got expected UDP response)"
+    else
+        log_fail "$name (expected UP, UDP response missing marker '$marker')"
+        echo "       response: '$out'"
+    fi
+}
+
+stream_udp_expect_down() {
+    local name="$1"
+    local port="$2"
+    local marker="$3"
+    local out
+
+    check_nginx_alive "$name"
+
+    out=$(echo "ping" | nc -u -w 2 127.0.0.1 "$port" 2>/dev/null || true)
+    if [[ "$out" == *"$marker"* ]]; then
+        log_fail "$name (expected DOWN, but got UDP response with marker)"
+        echo "       response: '$out'"
+    else
+        log_ok "$name (DOWN, no successful UDP response)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+echo "=============================================="
+echo " Health-check module scenario tests"
+echo "=============================================="
+
+start_back_server
+start_nginx
+
+# ---------------------------------------------------------------------------
+# Param scenarios with their own timeline (mandatory / fails / passes)
+# Config uses interval=1s; F01 fails=5; R01 passes=5 (wider mid window).
+# Early assert must be FAST: do not poll for the expected down value
+# (that races with the first successful probe clearing mandatory).
+# ---------------------------------------------------------------------------
+echo ""
+echo "--- Param scenarios: early snapshot (mandatory, before probes) ---"
+# Only wait for peers to show up in SHM, then assert once.
+sleep 0.15
+check_nginx_alive "param early"
+peer_expect_down "M01 mandatory early (before first pass)" 18201
+peer_expect_up   "M02 no mandatory early (starts up)"     18202
+peer_expect_down "R01 mandatory+passes=5 early (still down)" 18222
+
+echo ""
+echo "--- Param scenarios: mid snapshot (~1s, under fails/passes threshold) ---"
+sleep 1.0
+check_nginx_alive "param mid"
+# fails=5: fewer than 5 failures so far -> still up
+peer_expect_up   "F01 fails=5 mid (not yet down)" 18221
+# passes=5: fewer than 5 successes so far -> still down
+peer_expect_down "R01 passes=5 mid (not yet up)" 18222
+
+log_info "Waiting ${WAIT_SEC}s for remaining health checks to stabilize..."
+sleep "$WAIT_SEC"
+check_nginx_alive "initial wait"
+
+echo ""
+echo "--- Param scenarios: late snapshot (after stabilize) ---"
+peer_expect_up   "M01 mandatory late (after passes)" 18201
+peer_expect_up   "M02 no mandatory late"             18202
+peer_expect_down "F01 fails=5 late (down after 5 fails)" 18221
+peer_expect_up   "R01 passes=5 late (up after 5 passes)" 18222
+
+# port= : probe uses alternate port
+http_expect_up   "P01 port= HC good (app+probe 200)" "/p01" "P01-APP-OK"
+http_expect_down "P02 port= HC 503 (probe fail)"     "/p02"
+
+# U01: uri=/health (route returns 200) -> UP
+http_expect_up "U01 uri=/health" "/u01" "U01-URI-HEALTH-OK"
+
+# U02: uri=/no-such (default 404, match status 200) -> DOWN
+http_expect_down "U02 uri=/no-such" "/u02"
+
+check_nginx_alive "param scenarios"
+
+echo ""
+echo "--- Dynamic fails/passes (control API) ---"
+
+# D01: fails=3, start healthy -> flip to 503 -> must go DOWN
+backend_set 18401 200 "D01-DYNAMIC-OK port=18401" || true
+down=$(wait_peer_state 18401 0 12) || true
+if [[ "$down" == "0" ]]; then
+    log_ok "D01 setup UP before flip (down=0)"
+else
+    log_fail "D01 setup expected UP before flip, got down=$down"
+fi
+backend_set 18401 503 "D01-DYNAMIC-FAIL port=18401" || true
+down=$(wait_peer_state 18401 1 12) || true
+if [[ "$down" == "1" ]]; then
+    log_ok "D01 after flip to 503 -> DOWN (fails=3)"
+else
+    log_fail "D01 after flip expected DOWN, got down=$down"
+fi
+
+# D02: mandatory + passes=3, start 503 -> flip to 200 -> must go UP
+backend_set 18402 503 "D02-DYNAMIC-FAIL port=18402" || true
+down=$(wait_peer_state 18402 1 12) || true
+if [[ "$down" == "1" ]]; then
+    log_ok "D02 setup DOWN before flip (down=1)"
+else
+    log_fail "D02 setup expected DOWN before flip, got down=$down"
+fi
+backend_set 18402 200 "D02-DYNAMIC-OK port=18402" || true
+down=$(wait_peer_state 18402 0 12) || true
+if [[ "$down" == "0" ]]; then
+    log_ok "D02 after flip to 200 -> UP (passes=3)"
+else
+    log_fail "D02 after flip expected UP, got down=$down"
+fi
+
+check_nginx_alive "dynamic fails/passes"
+
+
+echo ""
+echo "--- Jitter / interval / multi-peer / closed / gRPC-3 ---"
+
+# J01: HTTP jitter=500ms appears in report
+j=$(peer_report_field 18501 jitter http)
+if [[ "$j" == "500" ]]; then
+    log_ok "J01 HTTP jitter in report (jitter=$j)"
+else
+    log_fail "J01 HTTP jitter expected 500, got '$j'"
+fi
+
+# J02: STREAM jitter=500ms
+j=$(peer_report_field 19130 jitter stream)
+if [[ "$j" == "500" ]]; then
+    log_ok "J02 STREAM jitter in report (jitter=$j)"
+else
+    log_fail "J02 STREAM jitter expected 500, got '$j'"
+fi
+
+# I01/I02: interval values in report
+iv1=$(peer_report_field 18511 interval http)
+iv2=$(peer_report_field 18512 interval http)
+if [[ "$iv1" == "1000" ]]; then
+    log_ok "I01 HTTP interval in report (interval=$iv1)"
+else
+    log_fail "I01 HTTP interval expected 1000, got '$iv1'"
+fi
+if [[ "$iv2" == "2000" ]]; then
+    log_ok "I02 HTTP interval in report (interval=$iv2)"
+else
+    log_fail "I02 HTTP interval expected 2000, got '$iv2'"
+fi
+
+# I01 vs I02 probe rate over ~5s window (HTTP)
+backend_reset_count 18511
+backend_reset_count 18512
+sleep 5
+c1=$(backend_get_count 18511)
+c2=$(backend_get_count 18512)
+if [[ "$c1" =~ ^[0-9]+$ && "$c2" =~ ^[0-9]+$ && "$c1" -gt "$c2" ]]; then
+    log_ok "I01/I02 HTTP probe rate (count 1s=$c1 > 2s=$c2)"
+else
+    log_fail "I01/I02 HTTP probe rate expected count(1s) > count(2s), got $c1 vs $c2"
+fi
+
+# I03/I04 STREAM interval report + rate
+iv3=$(peer_report_field 19131 interval stream)
+iv4=$(peer_report_field 19132 interval stream)
+if [[ "$iv3" == "1000" ]]; then
+    log_ok "I03 STREAM interval in report (interval=$iv3)"
+else
+    log_fail "I03 STREAM interval expected 1000, got '$iv3'"
+fi
+if [[ "$iv4" == "2000" ]]; then
+    log_ok "I04 STREAM interval in report (interval=$iv4)"
+else
+    log_fail "I04 STREAM interval expected 2000, got '$iv4'"
+fi
+backend_reset_count 19131
+backend_reset_count 19132
+sleep 5
+c3=$(backend_get_count 19131)
+c4=$(backend_get_count 19132)
+if [[ "$c3" =~ ^[0-9]+$ && "$c4" =~ ^[0-9]+$ && "$c3" -gt "$c4" ]]; then
+    log_ok "I03/I04 STREAM probe rate (count 1s=$c3 > 2s=$c4)"
+else
+    log_fail "I03/I04 STREAM probe rate expected count(1s) > count(2s), got $c3 vs $c4"
+fi
+
+# MP01: multi-peer HTTP - good peer UP, bad DOWN; client not fully 502
+d_good=$(peer_report_down 18521)
+d_bad=$(peer_report_down 18522)
+code=$(curl -s -o /tmp/hc-mp01-body -w "%{http_code}" --max-time 3 "http://127.0.0.1:18080/mp01" || echo "000")
+if [[ "$d_good" == "0" && "$d_bad" == "1" ]]; then
+    log_ok "MP01 HTTP peers state (good down=0, bad down=1)"
+else
+    log_fail "MP01 HTTP peers state expected good=0 bad=1, got good=$d_good bad=$d_bad"
+fi
+if [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
+    log_ok "MP01 HTTP partial availability (client code=$code)"
+else
+    log_fail "MP01 HTTP partial availability expected 2xx, got code=$code"
+fi
+
+# MP02: multi-peer STREAM - good UP bad DOWN; nc still gets GOOD body
+d_good=$(peer_report_down 19133)
+d_bad=$(peer_report_down 19134)
+out=$(echo "ping" | nc -w 2 127.0.0.1 19033 2>/dev/null || true)
+if [[ "$d_good" == "0" && "$d_bad" == "1" ]]; then
+    log_ok "MP02 STREAM peers state (good down=0, bad down=1)"
+else
+    log_fail "MP02 STREAM peers state expected good=0 bad=1, got good=$d_good bad=$d_bad"
+fi
+if [[ "$out" == *"MP02-PEER-GOOD"* ]]; then
+    log_ok "MP02 STREAM partial availability (got GOOD body)"
+else
+    log_fail "MP02 STREAM partial availability missing GOOD body (got '$out')"
+fi
+
+# C01: HTTP closed port -> DOWN
+peer_expect_down "C01 HTTP closed port" 18599
+http_expect_down "C01 HTTP closed port client" "/c01"
+
+# C02: STREAM closed port -> DOWN
+peer_expect_down "C02 STREAM closed port" 19199
+out=$(echo "ping" | nc -w 2 127.0.0.1 19099 2>/dev/null || true)
+if [[ -z "$out" || "$out" != *"S01-TCP-OK"* ]]; then
+    log_ok "C02 STREAM closed port client (no successful match body)"
+else
+    log_fail "C02 STREAM closed port client unexpectedly got: '$out'"
+fi
+
+# G05: gRPC SERVICE_UNKNOWN (3) -> DOWN
+peer_expect_down "G05 grpc SERVICE_UNKNOWN" 18135
+
+check_nginx_alive "jitter/interval/multi/closed/grpc3"
+
+
+
+echo ""
+echo "--- HTTP scenarios (curl -> :18080) ---"
+
+# H01: status exact 200 -> UP
+http_expect_up "H01 status exact 200" "/h01" "H01-STATUS-OK"
+
+# H02: status 503 while match expects 200 -> DOWN
+http_expect_down "H02 status 503 vs match 200" "/h02"
+
+# H03: status 201 in range 200-299 -> UP
+http_expect_up "H03 status range 200-299 (201)" "/h03" "H03-STATUS-RANGE"
+
+# H04: status negation !500-599 with backend 200 -> UP
+http_expect_up "H04 status !500-599 (200)" "/h04" "H04-STATUS-NEGATION-OK"
+
+# H05: status negation !500-599 with backend 503 -> DOWN
+http_expect_down "H05 status !500-599 (503)" "/h05"
+
+# H06: header = good-value -> UP
+http_expect_up "H06 header = good-value" "/h06" "H06-HEADER-EQ-OK"
+
+# H07: header = good-value fails (bad value) -> DOWN
+http_expect_down "H07 header = mismatch" "/h07"
+
+# H08: header != bad-value -> UP
+http_expect_up "H08 header != bad-value" "/h08" "H08-HEADER-NE-OK"
+
+# H09: header ~ good -> UP
+http_expect_up "H09 header ~ good" "/h09" "H09-HEADER-RE-OK"
+
+# H10: header ~ good fails -> DOWN
+http_expect_down "H10 header ~ good fails" "/h10"
+
+# H11: header !~ error|fail -> UP
+http_expect_up "H11 header !~ error|fail" "/h11" "H11-HEADER-NRE-OK"
+
+# H12: header present -> UP
+http_expect_up "H12 header present" "/h12" "H12-HEADER-PRESENT-OK"
+
+# H13: header absent -> UP
+http_expect_up "H13 header absent" "/h13" "H13-HEADER-ABSENT-OK"
+
+# H14: body exact equal -> UP
+http_expect_up "H14 body =" "/h14" "exact-body-marker"
+
+# H15: body exact equal fails -> DOWN
+http_expect_down "H15 body = fails" "/h15"
+
+# H16: body != forbidden -> UP
+http_expect_up "H16 body !=" "/h16" "H16-BODY-NE-OK"
+
+# H17: body ~ HEALTHY-MARKER -> UP
+http_expect_up "H17 body ~ HEALTHY-MARKER" "/h17" "HEALTHY-MARKER"
+
+# H18: body ~ fails -> DOWN
+http_expect_down "H18 body ~ fails" "/h18"
+
+# H19: body !~ ERROR|FAIL -> UP
+http_expect_up "H19 body !~ ERROR|FAIL" "/h19" "H19-BODY-NRE-OK"
+
+# H20: status + header -> UP
+http_expect_up "H20 status+header" "/h20" "H20-STATUS-HEADER-OK"
+
+# H21: status + body -> UP
+http_expect_up "H21 status+body" "/h21" "HEALTHY-MARKER"
+
+# H22: header + body -> UP
+http_expect_up "H22 header+body" "/h22" "HEALTHY-MARKER"
+
+# H23: full combined status+header+body -> UP
+http_expect_up "H23 combined all" "/h23" "HEALTHY-MARKER"
+
+# H24: combined, body fails -> DOWN
+http_expect_down "H24 combined body fails" "/h24"
+
+# H25: no match, status 200 -> UP (default 2xx/3xx)
+http_expect_up "H25 no match status 200" "/h25" "H25-NO-MATCH-OK"
+
+# H26: no match, status 404 -> DOWN
+http_expect_down "H26 no match status 404" "/h26"
+
+# H27: status 201 in range 200-299 -> UP
+http_expect_up "H27 status 201 in range 200-299" "/h27" "H27-STATUS-RANGE"
+
+# H28: status 301 with match status 200 -> DOWN
+http_expect_down "H28 status 301 vs match 200" "/h28"
+
+# H29: HTTPS status 200 (mirrors H01) -> UP
+http_expect_up "H29 HTTPS status 200" "/h29" "H29-HTTPS-STATUS-200"
+
+# H30: HTTPS header exact match (mirrors H06) -> UP
+http_expect_up "H30 HTTPS header =" "/h30" "H30-HTTPS-HEADER-EQ-OK"
+
+check_nginx_alive "HTTP scenarios"
+
+echo ""
+echo "--- gRPC scenarios (peer state via /hc-report) ---"
+
+# G01: grpc SERVING(1) -> UP
+peer_expect_up "G01 grpc SERVING" 18131
+
+# G02: grpc NOT_SERVING(0) -> DOWN
+peer_expect_down "G02 grpc NOT_SERVING" 18132
+
+# G03: grpc UNKNOWN(2) -> DOWN
+peer_expect_down "G03 grpc UNKNOWN" 18133
+
+# G04: grpcs SERVING(1) -> UP
+peer_expect_up "G04 grpcs SERVING" 18134
+
+check_nginx_alive "gRPC scenarios"
+
+echo ""
+echo "--- STREAM scenarios (nc) ---"
+
+# S01: TCP exact expect -> UP
+stream_tcp_expect_up "S01 TCP exact" 19001 "S01-TCP-OK"
+
+# S02: TCP wrong expect -> DOWN
+stream_tcp_expect_down "S02 TCP wrong exact" 19002 "S02-TCP-FAIL"
+
+# S03: TCP regex -> UP
+stream_tcp_expect_up "S03 TCP regex" 19003 "S03-TCP-REGEX"
+
+# S04: TCP regex fail -> DOWN
+stream_tcp_expect_down "S04 TCP regex fail" 19004 "S04-TCP-REGEX-FAIL"
+
+# S05: TCP != -> UP
+stream_tcp_expect_up "S05 TCP !=" 19005 "S05-TCP-NE"
+
+# S06: TCP !~ -> UP
+stream_tcp_expect_up "S06 TCP !~" 19006 "S06-TCP-NRE"
+
+# S07: TLS regex -> UP
+stream_tcp_expect_up "S07 TLS regex" 19007 "S07-TLS-OK"
+
+# S08: TLS wrong expect -> DOWN
+stream_tcp_expect_down "S08 TLS wrong" 19008 "S08-TLS-FAIL"
+
+# S09: UDP regex -> UP
+stream_udp_expect_up "S09 UDP regex" 19009 "S09-UDP-OK"
+
+# S10: UDP wrong expect -> DOWN
+stream_udp_expect_down "S10 UDP wrong" 19010 "S10-UDP-FAIL"
+
+# S11: TCP multiple expects -> UP
+stream_tcp_expect_up "S11 TCP multi expect" 19011 "S11-TCP-MULTI"
+
+# S12: TCP short send -> UP
+stream_tcp_expect_up "S12 TCP short send" 19012 "S12-TCP-EMPTY-SEND"
+
+# S13: TLS regex -> UP
+stream_tcp_expect_up "S13 TLS regex" 19013 "S13-TLS-REGEX"
+
+# S14: TCP case-insensitive regex -> UP
+stream_tcp_expect_up "S14 TCP case regex" 19014 "S14-TCP-CASE"
+
+# S15: UDP regex -> UP
+stream_udp_expect_up "S15 UDP regex" 19015 "S15-UDP-REGEX"
+
+# S16: TCP partial match -> UP
+stream_tcp_expect_up "S16 TCP partial" 19016 "S16-TCP-PARTIAL"
+
+# S17: TLS != -> UP
+stream_tcp_expect_up "S17 TLS !=" 19017 "S17-TLS-NE"
+
+# S18: TCP long body -> UP
+stream_tcp_expect_up "S18 TCP long body" 19018 "longer body content"
+
+# S19: UDP exact -> UP
+stream_udp_expect_up "S19 UDP exact" 19019 "S19-UDP-EXACT"
+
+# S20: TCP !~ negation -> UP
+stream_tcp_expect_up "S20 TCP !~ negation" 19020 "S20-TCP-NEGATION"
+
+# S21: TLS combined expects -> UP
+stream_tcp_expect_up "S21 TLS combined" 19021 "S21-TLS-COMBINED"
+
+# S22: TCP basic regex -> UP
+stream_tcp_expect_up "S22 TCP basic" 19022 "S22-TCP-BASIC"
+
+check_nginx_alive "STREAM scenarios"
+
+echo ""
+echo "--- SHM report: HTTP context (curl :18080/hc-report) ---"
+curl -s --max-time 2 "http://127.0.0.1:18080/hc-report" || true
+
+echo ""
+echo "--- SHM report: STREAM context (nc :18081) ---"
+# stream health_check_report speaks plain TCP, not HTTP
+nc -w 2 127.0.0.1 18081 2>/dev/null || true
+
+echo ""
+echo "=============================================="
+echo " Results: ${pass_cnt} passed, ${fail_cnt} failed"
+echo "=============================================="
+
+if [[ "$fail_cnt" -gt 0 ]]; then
+    exit 1
+fi
+exit 0
