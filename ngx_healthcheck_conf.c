@@ -394,9 +394,9 @@ _hc_http_postconfiguration(ngx_conf_t *cf)
         ngx_str_t  zname = hmc->shm_name.len
                            ? hmc->shm_name
                            : (ngx_str_t) ngx_string("http_healthcheck_zone");
-        size_t     zsize = hmc->shm_size
-                           ? hmc->shm_size
-                           : ((size_t) 1024 * 1024 + ngx_http_generation * ngx_pagesize);
+
+        size_t     zsize = (hmc->shm_size ? hmc->shm_size : (size_t) 1024 * 1024)
+                           + ngx_http_generation * ngx_pagesize;
 
         ngx_shm_zone_t *shm = ngx_shared_memory_add(cf, &zname, zsize,
                                                      &ngx_http_healthcheck_module);
@@ -1221,9 +1221,8 @@ _hc_stream_postconfiguration(ngx_conf_t *cf)
         ngx_str_t  zname = hmc->shm_name.len
                            ? hmc->shm_name
                            : (ngx_str_t) ngx_string("stream_healthcheck_zone");
-        size_t     zsize = hmc->shm_size
-                           ? hmc->shm_size
-                           : ((size_t) 1024 * 1024 + ngx_stream_generation * ngx_pagesize);
+        size_t     zsize = (hmc->shm_size ? hmc->shm_size : (size_t) 1024 * 1024)
+                           + ngx_stream_generation * ngx_pagesize;
 
         ngx_shm_zone_t *shm = ngx_shared_memory_add(cf, &zname, zsize,
                                                      &ngx_stream_healthcheck_module);
@@ -1609,9 +1608,7 @@ _hc_stream_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     if (!match) {
         return "memory allocation error at \"match\" directive handler";
     }
-    /* must use stream match size: array elements are stream_match_t;
-     * zeroing with http_match_t size overflows into neighbouring slots
-     * and corrupts later match names (e.g. m_s05 "not found"). */
+
     ngx_memzero(match, sizeof(ngx_healthcheck_stream_match_t));
     ngx_strdup_ntchar(cf->pool, &match->name, (char *)(((ngx_str_t *)cf->args->elts)[1]).data);
 
