@@ -30,7 +30,7 @@
 
   - HTTP: `status` (коды/диапазоны, отрицание), `header` (наличие/отсутствие, = / != / \~ / !\~), `body` (= / != / \~ / !\~)
   - STREAM: `send` (что отправить) + один или несколько `expect` (= / != / \~ / !\~)
-  - STREAM **без** `match` (pure TCP/UDP): success сразу после connect, без отправки данных и без ожидания ответа/close
+  - STREAM **без** `match`: pure TCP/TLS — success после connect; pure UDP — минимальный probe, любой ответ → UP
 
 - **Один `health_check` на upstream** — если для одного upstream указано несколько директив, используется только **первая**; последующие игнорируются с предупреждением в error log.
 
@@ -103,7 +103,7 @@ stream {
 | `passes` | Число подряд успешных проверок → peer **up** | `1` |  |
 | `mandatory` | Флаг (без значения) | отсутствует | Новый peer стартует в состоянии **down** |
 | `port` | Порт, на который идёт probe | порт peer’а из upstream | Позволяет проверять отдельный health-порт |
-| `match` | Имя блока `match` | — | Если не указан: HTTP/HTTPS — упрощённая логика (2xx/3xx и т.п.), gRPC — SERVING; STREAM TCP/UDP — pure connect-only (см. ниже) |
+| `match` | Имя блока `match` | — | Если не указан: HTTP/HTTPS — 2xx/3xx; gRPC — SERVING; STREAM TCP/TLS — pure connect; STREAM UDP — minimal probe + any reply |
 
 #### Параметры только HTTP
 
@@ -123,9 +123,10 @@ stream {
 - В STREAM директива ставится в `server` и **обязательно** указывает `upstream=...`.
 - На один upstream допускается фактически **один** `health_check`: при нескольких директивах для того же upstream используется только первая, остальные пишут `WARN` в error log и игнорируются.
 
-**Pure TCP/UDP (STREAM без `match`):**
+**Pure TCP/TLS / UDP (STREAM без `match`):**
 
-Если `match` не задан, проверка считается успешной сразу после TCP-handshake (для `tcp`/`tls`) или после «connect» сокета (для `udp`). Данные не отправляются, ответа и close не ждут. Удобно для сценария «порт открыт».
+- `tcp` / `tls`: success сразу после handshake. Данные не отправляются.
+- `udp`: отправляется минимальный probe (`"HC"`). Любой ответ в пределах `timeout` → UP; тишина → DOWN.
 
 **Примеры:**
 
@@ -148,11 +149,18 @@ server {
     health_check type=tcp interval=3s fails=2 passes=2 match=m_tcp upstream=backend_stream;
 }
 
-# STREAM: pure connect-only (без match)
+# STREAM: pure TCP connect-only (без match)
 server {
     listen 12346;
     proxy_pass backend_stream;
     health_check type=tcp interval=5s timeout=2s upstream=backend_stream;
+}
+
+# STREAM: pure UDP (без match) — probe + any reply
+server {
+    listen 12347 udp;
+    proxy_pass backend_udp;
+    health_check type=udp interval=5s timeout=2s upstream=backend_udp;
 }
 ```
 
@@ -212,7 +220,7 @@ match m_healthy {
 
 Можно указать несколько `expect` — все должны выполниться.
 
-Если `health_check` **без** `match`, блок не нужен: pure TCP/UDP connect-only (см. выше).
+Если `health_check` **без** `match`, блок не нужен: pure TCP/TLS connect-only или pure UDP probe (см. выше).
 
 **Пример:**
 
@@ -363,7 +371,7 @@ peers:
 | **MP** | multi-peer upstream (один up, один down) |
 | **I** | `interval=` (значение в отчёте + относительная частота probe’ов) |
 | **J** | `jitter=` (значение видно в SHM-отчёте) |
-| **CO** | pure TCP connect-only (без `match`): открытый порт → UP, закрытый → DOWN |
+| **CO** | pure TCP/UDP (без `match`): TCP open/closed; UDP probe+reply / silence |
 | **T** | `timeout=` (единый таймаут probe; smoke — peer остаётся UP) |
 | **X** | несколько `health_check` на один upstream: используется первый, в error log — `ignoring subsequent` |
 

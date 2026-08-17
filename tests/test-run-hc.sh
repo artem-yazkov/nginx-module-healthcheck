@@ -708,6 +708,12 @@ else
     log_fail "CO02 pure TCP closed port client unexpectedly got: '$out'"
 fi
 
+# CO03: pure UDP no match, open port with reply -> UP
+peer_expect_up "CO03 pure UDP open port" 19143
+
+# CO04: pure UDP no match, closed port -> DOWN
+peer_expect_down "CO04 pure UDP closed port" 19197
+
 # T01: HTTP timeout=2s, healthy backend -> UP
 http_expect_up "T01 HTTP timeout=2s" "/t01" "T01-TIMEOUT-OK"
 

@@ -244,10 +244,9 @@ _req_on_write(ngx_event_t  *wev)
 
     size = ctx->send_data->last - ctx->send_data->pos;
 
-    /* pure TCP/UDP without match and nothing to send: success after connect */
+    /* pure TCP without match and nothing to send: success after connect */
     if (size == 0
-        && (ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
-            || ctx->proto_type == NGX_HEALTHCHECK_PROTO_UDP)
+        && ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
         && ctx->hc_stream && ctx->hc_stream->match == NULL)
     {
         if (wev->timer_set) {
@@ -273,9 +272,8 @@ _req_on_write(ngx_event_t  *wev)
             }
             wev->handler = _req_empty_handler;
 
-            /* pure TCP/UDP without match: success right after connect+send */
-            if ((ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
-                 || ctx->proto_type == NGX_HEALTHCHECK_PROTO_UDP)
+            /* pure TCP without match: success right after connect */
+            if (ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
                 && ctx->hc_stream && ctx->hc_stream->match == NULL)
             {
                 _req_finalize(ctx, NGX_OK);
@@ -314,7 +312,10 @@ _req_on_read(ngx_event_t  *rev)
     ctx = c->data;
 
     if (rev->timedout) {
-        if (!ctx->recv_data || ctx->recv_data->last == ctx->recv_data->end) {
+        /* empty / missing buffer => fail; any received data => success */
+        if (!ctx->recv_data
+            || ctx->recv_data->last == ctx->recv_data->pos)
+        {
             ngx_log_debug(NGX_LOG_DEBUG_HTTP, rev->log, NGX_ETIMEDOUT,
                           "_req_on_read:: read timeout from %V", &ctx->conn_name);
             _req_finalize(ctx, NGX_ETIMEDOUT);
@@ -409,7 +410,7 @@ _req_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
     }
 
     ctx->result = rc;
-    /* Empty body: fail for HTTP/gRPC; keep OK for pure TCP/UDP connect-only. */
+    /* Empty body: fail for HTTP/gRPC; pure TCP may be empty; pure UDP is checked in on_complete. */
     if ((ctx->result == NGX_OK) &&
         (!ctx->recv_data || (ctx->recv_data->last == ctx->recv_data->pos)))
     {
@@ -478,8 +479,10 @@ _reqmng_udp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
         req_data     = (char *)ctx->hc_stream->match->send.data;
         req_data_len = ctx->hc_stream->match->send.len;
     } else if (ctx->hc_stream && ctx->hc_stream->match == NULL) {
-        /* pure connect-only: send nothing */
-        return 0;
+        /* pure UDP: minimal probe datagram; any reply => UP */
+        static const char probe[] = "HC";
+        req_data     = (char *) probe;
+        req_data_len = sizeof(probe) - 1;
     } else {
         req_data     = "nginx health check";
         req_data_len = ngx_strlen(req_data);
@@ -719,8 +722,14 @@ _reqmng_udp_on_complete(reqmng_ctx_t *ctx)
             _reqmng_udp_tcp_on_complete_check_match(ctx);
 
         } else if (ctx->hc_stream) {
-            /* pure UDP (no match): any successful exchange counts as up */
-            ctx->result = NGX_OK;
+            /* pure UDP: require a non-empty reply */
+            if (ctx->recv_data
+                && ctx->recv_data->last > ctx->recv_data->pos)
+            {
+                ctx->result = NGX_OK;
+            } else {
+                ctx->result = NGX_ERROR;
+            }
         } else {
             ctx->result = NGX_ERROR;
         }
@@ -1317,10 +1326,9 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
     }
 
     send_size = ctx->req_generator(ctx, NULL, 0);
-    /* send_size == 0 is valid for pure TCP/UDP connect-only (no match) */
+    /* send_size == 0 is valid only for pure TCP connect-only (no match) */
     if (send_size == 0
-        && !((ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
-              || ctx->proto_type == NGX_HEALTHCHECK_PROTO_UDP)
+        && !(ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
              && ctx->hc_stream && ctx->hc_stream->match == NULL))
     {
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
