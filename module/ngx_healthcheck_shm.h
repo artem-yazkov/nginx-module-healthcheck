@@ -155,6 +155,11 @@ ngx_hc_peer_t  *ngx_hc_add_peer(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 ngx_hc_peer_t  *ngx_hc_lookup(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,
                                struct sockaddr *sa, socklen_t socklen);
 
+/* Fallback lookup by sockaddr only (name ignored). Increments refs. */
+ngx_hc_peer_t  *ngx_hc_lookup_by_sockaddr(ngx_hc_shm_ctx_t *ctx,
+                                          struct sockaddr *sa,
+                                          socklen_t socklen);
+
 /*
  * Drop a reference obtained from ngx_hc_lookup() or ngx_hc_add_peer().
  * When refs reaches zero a subsequent reconcile may free the peer

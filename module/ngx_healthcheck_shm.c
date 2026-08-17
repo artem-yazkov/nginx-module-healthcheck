@@ -396,6 +396,46 @@ ngx_hc_lookup(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,
 }
 
 
+/* Fallback: find peer by sockaddr only (full hash walk, rare path). */
+ngx_hc_peer_t *
+ngx_hc_lookup_by_sockaddr(ngx_hc_shm_ctx_t *ctx,
+                          struct sockaddr *sa, socklen_t socklen)
+{
+    ngx_uint_t           b;
+    ngx_hc_hash_node_t  *p;
+    ngx_hc_hash_t       *h;
+    ngx_hc_peer_t       *value = NULL;
+
+    if (ctx == NULL || ctx->hash == NULL || sa == NULL || socklen == 0) {
+        return NULL;
+    }
+
+    h = ctx->hash;
+
+    ngx_shmtx_lock(&h->mutex);
+
+    for (b = 0; b < h->size && value == NULL; b++) {
+        for (p = h->buckets[b]; p; p = p->next) {
+            if (p->socklen == socklen
+                && ngx_cmp_sockaddr(sa, socklen,
+                                    (struct sockaddr *) &p->sockaddr,
+                                    p->socklen, 1) == 0)
+            {
+                value = p->peer;
+                if (value) {
+                    (void) ngx_atomic_fetch_add(&value->refs, 1);
+                }
+                break;
+            }
+        }
+    }
+
+    ngx_shmtx_unlock(&h->mutex);
+
+    return value;
+}
+
+
 /*
  * Drop one reference obtained from ngx_hc_lookup() or ngx_hc_add_peer().
  * Uses atomic decrement under the hash mutex so that a concurrent free
@@ -521,8 +561,10 @@ ngx_hc_timer_add_locked(ngx_hc_timer_tree_t *t, ngx_slab_pool_t *pool,
 
     tn = ngx_slab_alloc(pool, sizeof(ngx_hc_timer_node_t));
     if (tn == NULL) {
+        /* No timer_node; next reconcile/mark will retry the insert. */
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
-                      "hc: slab alloc failed for timer node");
+                      "hc: slab alloc failed for timer node "
+                      "(will retry on next reconcile)");
         return NGX_ERROR;
     }
 
