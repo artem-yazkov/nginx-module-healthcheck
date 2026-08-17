@@ -127,6 +127,7 @@ stream {
 
 - `tcp` / `tls`: success сразу после handshake. Данные не отправляются.
 - `udp`: отправляется минимальный probe (`"HC"`). Любой ответ в пределах `timeout` → UP; тишина → DOWN.
+  (UDP не имеет handshake, поэтому pure-UDP без обмена данными был бы бессмысленным.)
 
 **Примеры:**
 
@@ -336,6 +337,61 @@ peers:
 | `interval` | время  | —                     | Интервал, записываемый в peer |
 
 В stress-режиме реальные сетевые проверки отключены.
+
+---
+
+## Limitations
+
+Известные ограничения модуля. Это не баги конфигурации, а текущие границы дизайна.
+
+### Конфигурация и модель проверок
+
+- **Один `health_check` на upstream.**
+  При нескольких директивах для одного upstream используется только первая; остальные пишут `WARN` в error log и игнорируются. Нельзя одновременно повесить, например, HTTP- и gRPC-проверку на один upstream.
+
+- **На каждом reload создаётся новая SHM-зона** (размер зоны зависит от generation).
+  Состояние peer’ов (down, rise/fall) после reload не сохраняется — все peer’ы стартуют заново (с учётом `mandatory`).
+
+### Probe / протоколы
+
+- **TLS на стороне probe базовый.**
+  Используется `SSL_VERIFY_NONE`, нет client certificate, нет настройки CA / verify depth / cipher suite специально для healthcheck. Для mutual TLS или строгой проверки сертификата бэкенда модуль пока не подходит.
+
+- **gRPC — минимальный клиент, не полный HTTP/2 стек.**
+  Разбираются фреймы DATA/HEADERS на stream 1, protobuf `HealthCheckResponse.status`, опционально literal `grpc-status` в trailers.
+  Не поддерживаются: compressed DATA, CONTINUATION, полноценный HPACK, SETTINGS ACK на read-path, произвольный service/method (зашит `grpc.health.v1.Health/Check`).
+
+- **Обычный HTTP healthcheck — только HTTP/1.1.**
+  HTTP/2 используется лишь в gRPC-пути.
+
+- **Pure UDP (без `match`)** шлёт минимальный probe (`"HC"`) и ждёт любой ответ в пределах `timeout`.
+  Тишина или закрытый порт → DOWN. Это не проверка «порт слушает» в смысле TCP handshake: без ответа приложения UDP остаётся DOWN.
+
+- **Размер ответа ограничен ~256 KiB.**
+  Более крупные ответы приводят к ошибке probe.
+
+### Concurrency / SHM
+
+- **Зависший или очень долгий probe держит peer.**
+  Ownership снимается принудительно только если worker мёртв (`kill(pid,0) → ESRCH`).
+  Живой worker с «залипшим» probe продолжает держать peer: другие worker’ы его не проверяют, пока probe не завершится или процесс не умрёт.
+  Это сознательный компромисс ради отсутствия use-after-free.
+
+- **Pure lookup refs никогда не force-clear’ятся.**
+  Если процесс взял `lookup`/`add_peer` и умер, не сделав `peer_release`, peer может остаться с `refs > 0` до пересоздания зоны. При короткоживущих pure-ref (как в `is_peer_down`) на практике не проявляется.
+
+- **Нехватка slab-памяти на timer-node.**
+  Peer может временно остаться без таймера; восстановление — на следующем reconcile.
+
+- **Отчёт `health_check_report` ограничен буфером ~64 KiB.**
+  При очень большом числе peer’ов список обрезается.
+
+### Прочее
+
+- **Нет отдельной интеграции с passive `max_fails`.**
+  Модуль отдаёт active-статус через `is_peer_down`; политику смешивания с passive-логикой upstream задаёт сам nginx/конфиг.
+
+- **Unix/abstract sockets** формально поддерживаются через `sockaddr`+`socklen`, но отдельно не выверялись на всех edge-case’ах abstract-имён.
 
 ---
 
