@@ -218,6 +218,7 @@ _hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
                     "        -> type:             %ui (%s)        \n"
                     "        -> interval:         %M              \n"
                     "        -> jitter:           %M              \n"
+                    "        -> timeout:          %M              \n"
                     "        -> fails:            %ui             \n"
                     "        -> passes:           %ui             \n"
                     "        -> mandatory:        %ui             \n"
@@ -230,6 +231,7 @@ _hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
                     hc->type, hc->type >= type_length ? "UNEXPECTED" : type_names[hc->type],
                     hc->interval,
                     hc->jitter,
+                    hc->timeout,
                     hc->fails,
                     hc->passes,
                     hc->mandatory,
@@ -678,6 +680,7 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         .type       = NGX_HEALTHCHECK_PROTO_UNSET,
         .interval   = 5000,
         .jitter     = 0,
+        .timeout    = 5000,
         .fails      = 1,
         .passes     = 1,
         .uri        = ngx_string("/"),
@@ -724,6 +727,13 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         } else if (!ngx_strcmp_ntchar(&key, "jitter")) {
             if (!val.len || (hc->jitter = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
                 return "incorrect value for \"jitter\" argument";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "timeout")) {
+            if (!val.len
+                || (hc->timeout = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR
+                || hc->timeout == 0)
+            {
+                return "incorrect value for \"timeout\" argument";
             }
         } else if (!ngx_strcmp_ntchar(&key, "fails")) {
             if (!val.len
@@ -1143,6 +1153,7 @@ _hc_stream_dbg_main(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
                     "        -> type:             %ui (%s)        \n"
                     "        -> interval:         %M              \n"
                     "        -> jitter:           %M              \n"
+                    "        -> timeout:          %M              \n"
                     "        -> fails:            %ui             \n"
                     "        -> passes:           %ui             \n"
                     "        -> mandatory:        %ui             \n"
@@ -1153,6 +1164,7 @@ _hc_stream_dbg_main(ngx_log_t *log, ngx_healthcheck_stream_main_t *hmc)
                     hc->type, hc->type >= type_length ? "UNEXPECTED" : type_names[hc->type],
                     hc->interval,
                     hc->jitter,
+                    hc->timeout,
                     hc->fails,
                     hc->passes,
                     hc->mandatory,
@@ -1570,6 +1582,7 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
         .type          = NGX_HEALTHCHECK_PROTO_UNSET,
         .interval      = 5000,
         .jitter        = 0,
+        .timeout       = 5000,
         .fails         = 1,
         .passes        = 1,
         .mandatory     = 0,
@@ -1627,6 +1640,13 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
         } else if (!ngx_strcmp_ntchar(&key, "jitter")) {
             if (!val.len || (hc->jitter = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
                 return "incorrect value for \"jitter\" argument";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "timeout")) {
+            if (!val.len
+                || (hc->timeout = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR
+                || hc->timeout == 0)
+            {
+                return "incorrect value for \"timeout\" argument";
             }
         } else if (!ngx_strcmp_ntchar(&key, "fails")) {
             if (!val.len
