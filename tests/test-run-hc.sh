@@ -765,6 +765,9 @@ http_expect_up "H11 header !~ error|fail" "/h11" "H11-HEADER-NRE-OK"
 # H12: header present -> UP
 http_expect_up "H12 header present" "/h12" "H12-HEADER-PRESENT-OK"
 
+# H31: required header present but missing in response -> DOWN
+http_expect_down "H31 header present missing" "/h31"
+
 # H13: header absent -> UP
 http_expect_up "H13 header absent" "/h13" "H13-HEADER-ABSENT-OK"
 

@@ -755,30 +755,47 @@ _reqmng_http_on_complete_check_code(reqmng_ctx_t *ctx, ngx_str_t *version, ngx_s
         ngx_array_t *codes_max = &ctx->hc_http->match->stat_codes_max;
         ngx_array_t *codes_min = &ctx->hc_http->match->stat_codes_min;
         ngx_array_t *codes_not = &ctx->hc_http->match->stat_codes_not;
+        ngx_uint_t   has_positive = 0;
+        ngx_uint_t   matched_positive = 0;
+        ngx_uint_t   matched_negative = 0;
 
+        /* Negatives: any match fails. Positives: OR across ranges. */
         for (ngx_uint_t ic = 0; ic < codes_max->nelts; ic++) {
             ngx_uint_t *code_max = (ngx_uint_t *)codes_max->elts + ic;
             ngx_uint_t *code_min = (ngx_uint_t *)codes_min->elts + ic;
             ngx_uint_t *code_not = (ngx_uint_t *)codes_not->elts + ic;
+            ngx_uint_t  in_range = ((ngx_uint_t)code_i >= *code_min
+                                   && (ngx_uint_t)code_i <= *code_max);
 
             if (*code_not) {
-                ctx->result = ((ngx_uint_t)code_i >= *code_min && (ngx_uint_t)code_i <= *code_max) ?
-                        NGX_ERROR : NGX_OK;
+                if (in_range) {
+                    matched_negative = 1;
+                }
             } else {
-                ctx->result = ((ngx_uint_t)code_i >= *code_min && (ngx_uint_t)code_i <= *code_max) ?
-                        NGX_OK : NGX_ERROR;
+                has_positive = 1;
+                if (in_range) {
+                    matched_positive = 1;
+                }
             }
-            if (ctx->result != NGX_OK) {
-                break;
-            }
+        }
+
+        if (matched_negative) {
+            ctx->result = NGX_ERROR;
+        } else if (has_positive) {
+            ctx->result = matched_positive ? NGX_OK : NGX_ERROR;
+        } else {
+            /* only negatives (or none) and none matched -> OK */
+            ctx->result = NGX_OK;
         }
     }
 
     return ctx->result;
 }
 
+/* pe_seen marks PE rules that matched a present header (caller verifies). */
 static ngx_int_t
-_reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name, ngx_str_t *value)
+_reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name,
+                                      ngx_str_t *value, ngx_uint_t *pe_seen)
 {
     ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
                  "_reqmng_http_on_complete_check_header:: header name: \"%V\", header value: \"%V\"",
@@ -809,7 +826,10 @@ _reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name, ngx_st
         }
 
         if (*cmp == NGX_HEALTHCHECK_CMP_PE) {
-            /* present: seeing the header is enough */
+            /* present: mark seen, success */
+            if (pe_seen) {
+                pe_seen[in] = 1;
+            }
             ctx->result = NGX_OK;
 
         } else if (*cmp == NGX_HEALTHCHECK_CMP_NP) {
@@ -844,6 +864,35 @@ _reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name, ngx_st
 
         if (ctx->result != NGX_OK) {
             return ctx->result;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/* Fail if any PE (present) rule was never observed. */
+static ngx_int_t
+_reqmng_http_on_complete_check_headers_present(reqmng_ctx_t *ctx,
+                                               ngx_uint_t *pe_seen)
+{
+    if (!ctx->hc_http || !ctx->hc_http->match || pe_seen == NULL) {
+        return NGX_OK;
+    }
+
+    ngx_array_t *cmps = &ctx->hc_http->match->head_cmp;
+    ngx_array_t *names = &ctx->hc_http->match->head_names;
+
+    for (ngx_uint_t in = 0; in < cmps->nelts; in++) {
+        ngx_uint_t *cmp = (ngx_uint_t *)cmps->elts + in;
+
+        if (*cmp == NGX_HEALTHCHECK_CMP_PE && pe_seen[in] == 0) {
+            ngx_str_t *rname = (ngx_str_t *)names->elts + in;
+            ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
+                          "_reqmng_http_on_complete_check_headers_present:: "
+                          "required header \"%V\" is missing", rname);
+            ctx->result = NGX_ERROR;
+            return NGX_ERROR;
         }
     }
 
@@ -919,9 +968,20 @@ _reqmng_http_on_complete_check_body(reqmng_ctx_t *ctx, ngx_str_t *body)
 static void
 _reqmng_http_on_complete(reqmng_ctx_t *ctx)
 {
-    ngx_buf_t *buf = ctx->recv_data;
+    ngx_buf_t  *buf = ctx->recv_data;
+    ngx_uint_t *pe_seen = NULL;
+    ngx_uint_t  nheaders = 0;
 
     if (ctx->result == NGX_OK) {
+        /* pe_seen tracks which PE header rules were observed */
+        if (ctx->hc_http && ctx->hc_http->match
+            && ctx->hc_http->match->head_cmp.nelts > 0)
+        {
+            nheaders = ctx->hc_http->match->head_cmp.nelts;
+            pe_seen = ngx_pcalloc(ctx->pool, nheaders * sizeof(ngx_uint_t));
+            /* alloc fail: skip PE tracking for this probe */
+        }
+
         ngx_uint_t iline = 0;
         u_char *pos = buf->pos;
         u_char *tok = NULL;
@@ -950,7 +1010,7 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
                 if (rc == 3) {
                     ngx_str_t name  = { .data = line.data + caps[2], .len = (size_t)(caps[3] - caps[2]) };
                     ngx_str_t value = { .data = line.data + caps[4], .len = (size_t)(caps[5] - caps[4]) };
-                    if (_reqmng_http_on_complete_check_header(ctx, &name, &value) != NGX_OK) {
+                    if (_reqmng_http_on_complete_check_header(ctx, &name, &value, pe_seen) != NGX_OK) {
                         break;
                     }
                 } else {
@@ -958,6 +1018,10 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
                     break;
                 }
             } else {
+                /* empty line: end of headers, verify PE rules */
+                if (_reqmng_http_on_complete_check_headers_present(ctx, pe_seen) != NGX_OK) {
+                    break;
+                }
                 ngx_str_t body = { .len = buf->last - pos, .data = pos };
                 if (_reqmng_http_on_complete_check_body(ctx, &body) != NGX_OK) {
                     break;
