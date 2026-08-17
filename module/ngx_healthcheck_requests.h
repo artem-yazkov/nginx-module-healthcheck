@@ -37,9 +37,16 @@ typedef struct ngx_healthcheck_reqmng_request_s {
     void                                 *u_data_ctx;
     void                                 *u_data_pool;
     void                                 *u_data;
+
+    /* snapshot + slot from ngx_hc_run_t.epoch (process-local) */
+    ngx_uint_t                            zone_epoch;
+    ngx_uint_t                           *zone_epoch_slot;
 } ngx_healthcheck_reqmng_request_t;
 
 ngx_int_t ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t        **reqmng,
                                       ngx_healthcheck_reqmng_request_t *request);
+
+/* force-finish probes for this epoch slot (call after ngx_hc_stop_run) */
+void ngx_healthcheck_reqmng_cancel_all(ngx_uint_t *epoch_slot);
 
 #endif

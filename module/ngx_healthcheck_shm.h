@@ -111,6 +111,8 @@ typedef struct {
     ngx_hc_start_check_pt    on_healthcheck;
     ngx_event_t              check_ev;
     ngx_event_t              reconcile_ev;
+    /* process-local; 0 = stopped/invalid, else probes may touch SHM */
+    ngx_uint_t               epoch;
 } ngx_hc_run_t;
 
 /* zone init callback for ngx_shared_memory_add() */
@@ -118,6 +120,9 @@ ngx_int_t        ngx_hc_init_zone(ngx_shm_zone_t *zone, void *data);
 
 /* arm check + reconcile timers for this run (call once per worker). */
 void             ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run);
+
+/* stop timers and invalidate epoch (call from exit_process). */
+void             ngx_hc_stop_run(ngx_hc_run_t *run);
 
 /*
  * Format a human-readable status report of the healthcheck shared zone

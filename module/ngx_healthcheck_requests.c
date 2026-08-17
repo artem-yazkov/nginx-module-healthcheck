@@ -40,8 +40,18 @@ struct ngx_healthcheck_reqmng_s {
     void                                 *u_data_pool;
     void                                 *u_data;
 
+    /* zone lifetime guard: skip SHM if slot changed/zeroed */
+    ngx_uint_t                            zone_epoch;
+    ngx_uint_t                           *zone_epoch_slot;
+
+    ngx_queue_t                           link;         /* active probe list */
     unsigned                              finalized:1;  /* prevents double _req_finalize */
+    unsigned                              in_queue:1;
 };
+
+/* process-local list of in-flight probes (for exit_process cancel) */
+static ngx_queue_t  ngx_hc_active_probes;
+static ngx_uint_t   ngx_hc_active_probes_init = 0;
 
 /* ================ UDP/TCP/TLS stream processor ================== */
 
@@ -393,6 +403,11 @@ _req_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
     }
     ctx->finalized = 1;
 
+    if (ctx->in_queue) {
+        ngx_queue_remove(&ctx->link);
+        ctx->in_queue = 0;
+    }
+
     ctx->result = rc;
     /* Empty body: fail for HTTP/gRPC; keep OK for pure TCP/UDP connect-only. */
     if ((ctx->result == NGX_OK) &&
@@ -638,6 +653,14 @@ _reqmng_grpc_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 static void
 _reqmng_on_complete(reqmng_ctx_t *ctx)
 {
+    /* zone stopped/recreated: do not touch SHM pointers */
+    if (ctx->zone_epoch == 0
+        || ctx->zone_epoch_slot == NULL
+        || *ctx->zone_epoch_slot != ctx->zone_epoch)
+    {
+        return;
+    }
+
     if (ctx->u_on_complete) {
         ngx_healthcheck_reqmng_info_t info = {
             .module_type =  ctx->module_type,
@@ -1155,7 +1178,17 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
     ctx->u_data_ctx    = request->u_data_ctx;
     ctx->u_data_pool   = request->u_data_pool;
     ctx->u_data        = request->u_data;
+    ctx->zone_epoch      = request->zone_epoch;
+    ctx->zone_epoch_slot = request->zone_epoch_slot;
     ctx->finalized     = 0;
+    ctx->in_queue      = 0;
+
+    if (!ngx_hc_active_probes_init) {
+        ngx_queue_init(&ngx_hc_active_probes);
+        ngx_hc_active_probes_init = 1;
+    }
+    ngx_queue_insert_tail(&ngx_hc_active_probes, &ctx->link);
+    ctx->in_queue = 1;
 
     ngx_memcpy(&ctx->sockaddr, request->sockaddr, request->socklen);
     ctx->socklen = request->socklen;
@@ -1315,7 +1348,11 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
         /* pos == last → size 0 */
     }
 
-    _req_start(ctx);
+    if (_req_start(ctx) != NGX_OK) {
+        /* _req_start already finalized ctx on failure */
+        *reqmng = NULL;
+        return NGX_ERROR;
+    }
 
     return NGX_OK;
 
@@ -1323,5 +1360,31 @@ failed:
     _req_finalize(ctx, NGX_ERROR);
     *reqmng = NULL;   /* ctx was destroyed with the pool */
     return NGX_ERROR;
+}
+
+
+void
+ngx_healthcheck_reqmng_cancel_all(ngx_uint_t *epoch_slot)
+{
+    ngx_queue_t    *q, *next;
+    reqmng_ctx_t   *ctx;
+
+    if (!ngx_hc_active_probes_init) {
+        return;
+    }
+
+    for (q = ngx_queue_head(&ngx_hc_active_probes);
+         q != ngx_queue_sentinel(&ngx_hc_active_probes);
+         q = next)
+    {
+        next = ngx_queue_next(q);
+        ctx = ngx_queue_data(q, reqmng_ctx_t, link);
+
+        if (epoch_slot && ctx->zone_epoch_slot != epoch_slot) {
+            continue;
+        }
+
+        _req_finalize(ctx, NGX_ERROR);
+    }
 }
 

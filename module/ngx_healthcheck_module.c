@@ -151,17 +151,19 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 
     {
         ngx_healthcheck_reqmng_request_t request = {
-            .module_type = NGX_HTTP_MODULE,
-            .cycle       = (ngx_cycle_t *) ngx_cycle,
-            .ssl         = &hmc->ssl,
-            .hc_http     = hc,
-            .hc_stream   = NULL,
-            .sockaddr    = (struct sockaddr *) &value->sockaddr,
-            .socklen     = value->socklen,
-            .on_complete = ngx_http_reqmng_on_complete,
-            .u_data_ctx  = ctx,
-            .u_data_pool = pool,
-            .u_data      = value,
+            .module_type     = NGX_HTTP_MODULE,
+            .cycle           = (ngx_cycle_t *) ngx_cycle,
+            .ssl             = &hmc->ssl,
+            .hc_http         = hc,
+            .hc_stream       = NULL,
+            .sockaddr        = (struct sockaddr *) &value->sockaddr,
+            .socklen         = value->socklen,
+            .on_complete     = ngx_http_reqmng_on_complete,
+            .u_data_ctx      = ctx,
+            .u_data_pool     = pool,
+            .u_data          = value,
+            .zone_epoch      = hmc->shm_run.epoch,
+            .zone_epoch_slot = &hmc->shm_run.epoch,
         };
 
         rc = ngx_healthcheck_reqmng_sent(&reqmng, &request);
@@ -199,6 +201,8 @@ typedef struct {
     ngx_hc_shm_ctx_t  *ctx;
     ngx_slab_pool_t   *pool;
     ngx_hc_peer_t     *peer;
+    ngx_uint_t         zone_epoch;
+    ngx_uint_t        *zone_epoch_slot;
 } ngx_hc_stress_probe_t;
 
 
@@ -206,6 +210,14 @@ static void
 ngx_hc_stress_probe_handler(ngx_event_t *ev)
 {
     ngx_hc_stress_probe_t *p = ev->data;
+
+    if (p->zone_epoch == 0
+        || p->zone_epoch_slot == NULL
+        || *p->zone_epoch_slot != p->zone_epoch)
+    {
+        ngx_free(p);
+        return;
+    }
 
     /* always report success: the goal is SHM path load, not rise/fall logic */
     ngx_hc_check_finished(p->ctx, p->pool, p->peer, 1);
@@ -294,7 +306,8 @@ ngx_hc_stress_on_walk(ngx_hc_stress_conf_t *st,
 
 static void
 ngx_hc_stress_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
-                             ngx_hc_peer_t *value, ngx_msec_t delay)
+                             ngx_hc_peer_t *value, ngx_msec_t delay,
+                             ngx_uint_t epoch, ngx_uint_t *epoch_slot)
 {
     ngx_hc_stress_probe_t *p;
 
@@ -316,6 +329,8 @@ ngx_hc_stress_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
     p->ctx  = ctx;
     p->pool = pool;
     p->peer = value;
+    p->zone_epoch = epoch;
+    p->zone_epoch_slot = epoch_slot;
 
     p->ev.handler = ngx_hc_stress_probe_handler;
     p->ev.data    = p;
@@ -339,13 +354,17 @@ ngx_http_shm_on_healthcheck_stress(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 {
     ngx_healthcheck_http_main_t *hmc;
     ngx_msec_t                   delay = 50;
+    ngx_uint_t                   epoch = 0;
+    ngx_uint_t                  *slot = NULL;
 
     hmc = ngx_http_cycle_get_module_main_conf(ngx_cycle, ngx_http_healthcheck_module);
     if (hmc) {
         delay = hmc->stress.delay;
+        epoch = hmc->shm_run.epoch;
+        slot  = &hmc->shm_run.epoch;
     }
 
-    ngx_hc_stress_on_healthcheck(ctx, pool, value, delay);
+    ngx_hc_stress_on_healthcheck(ctx, pool, value, delay, epoch, slot);
 }
 
 
@@ -363,14 +382,18 @@ ngx_stream_shm_on_healthcheck_stress(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *poo
 {
     ngx_healthcheck_stream_main_t *hmc;
     ngx_msec_t                     delay = 50;
+    ngx_uint_t                     epoch = 0;
+    ngx_uint_t                    *slot = NULL;
 
     hmc = ngx_stream_cycle_get_module_main_conf(ngx_cycle,
                                                ngx_stream_healthcheck_module);
     if (hmc) {
         delay = hmc->stress.delay;
+        epoch = hmc->shm_run.epoch;
+        slot  = &hmc->shm_run.epoch;
     }
 
-    ngx_hc_stress_on_healthcheck(ctx, pool, value, delay);
+    ngx_hc_stress_on_healthcheck(ctx, pool, value, delay, epoch, slot);
 }
 
 #endif /* NGX_HEALTHCHECK_STRESS */
@@ -430,8 +453,17 @@ ngx_http_healthcheck_init_process(ngx_cycle_t *cycle)
 static void
 ngx_http_healthcheck_exit_process(ngx_cycle_t *cycle)
 {
-    ngx_healthcheck_http_main_t *hmc = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_healthcheck_module);
-    if (hmc && hmc->healthchecks.nelts) {
+    ngx_healthcheck_http_main_t *hmc =
+        ngx_http_cycle_get_module_main_conf(cycle, ngx_http_healthcheck_module);
+
+    if (hmc == NULL) {
+        return;
+    }
+
+    /* epoch=0: late callbacks skip SHM; do not close probe conns here */
+    ngx_hc_stop_run(&hmc->shm_run);
+
+    if (hmc->healthchecks.nelts) {
         ngx_ssl_cleanup_ctx(&hmc->ssl);
     }
 }
@@ -579,17 +611,19 @@ ngx_stream_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 
     {
         ngx_healthcheck_reqmng_request_t request = {
-            .module_type = NGX_STREAM_MODULE,
-            .cycle       = (ngx_cycle_t *) ngx_cycle,
-            .ssl         = &hmc->ssl,
-            .hc_http     = NULL,
-            .hc_stream   = hc,
-            .sockaddr    = (struct sockaddr *) &value->sockaddr,
-            .socklen     = value->socklen,
-            .on_complete = ngx_stream_reqmng_on_complete,
-            .u_data_ctx  = ctx,
-            .u_data_pool = pool,
-            .u_data      = value,
+            .module_type     = NGX_STREAM_MODULE,
+            .cycle           = (ngx_cycle_t *) ngx_cycle,
+            .ssl             = &hmc->ssl,
+            .hc_http         = NULL,
+            .hc_stream       = hc,
+            .sockaddr        = (struct sockaddr *) &value->sockaddr,
+            .socklen         = value->socklen,
+            .on_complete     = ngx_stream_reqmng_on_complete,
+            .u_data_ctx      = ctx,
+            .u_data_pool     = pool,
+            .u_data          = value,
+            .zone_epoch      = hmc->shm_run.epoch,
+            .zone_epoch_slot = &hmc->shm_run.epoch,
         };
 
         rc = ngx_healthcheck_reqmng_sent(&reqmng, &request);
@@ -649,8 +683,16 @@ ngx_stream_healthcheck_init_process(ngx_cycle_t *cycle)
 static void
 ngx_stream_healthcheck_exit_process(ngx_cycle_t *cycle)
 {
-    ngx_healthcheck_stream_main_t *hmc = ngx_stream_cycle_get_module_main_conf(cycle, ngx_stream_healthcheck_module);
-    if (hmc && hmc->healthchecks.nelts) {
+    ngx_healthcheck_stream_main_t *hmc =
+        ngx_stream_cycle_get_module_main_conf(cycle, ngx_stream_healthcheck_module);
+
+    if (hmc == NULL) {
+        return;
+    }
+
+    ngx_hc_stop_run(&hmc->shm_run);
+
+    if (hmc->healthchecks.nelts) {
         ngx_ssl_cleanup_ctx(&hmc->ssl);
     }
 }

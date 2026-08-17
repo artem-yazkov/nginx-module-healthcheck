@@ -1433,6 +1433,19 @@ ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run)
         return;
     }
 
+    /* non-zero epoch: in-flight probes may touch SHM */
+    run->epoch++;
+    if (run->epoch == 0) {
+        run->epoch = 1;
+    }
+
+    if (run->check_ev.timer_set) {
+        ngx_del_timer(&run->check_ev);
+    }
+    if (run->reconcile_ev.timer_set) {
+        ngx_del_timer(&run->reconcile_ev);
+    }
+
     ctx = run->zone->data;
     if (ctx && ctx->workers) {
         ngx_core_conf_t  *ccf;
@@ -1479,6 +1492,28 @@ ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run)
 
     /* run first reconcile immediately to populate the peer set */
     ngx_hc_reconcile_timer_handler(&run->reconcile_ev);
+}
+
+
+void
+ngx_hc_stop_run(ngx_hc_run_t *run)
+{
+    if (run == NULL) {
+        return;
+    }
+
+    /* invalidate first so late probe callbacks skip SHM */
+    run->epoch = 0;
+
+    if (run->check_ev.timer_set) {
+        ngx_del_timer(&run->check_ev);
+    }
+    if (run->reconcile_ev.timer_set) {
+        ngx_del_timer(&run->reconcile_ev);
+    }
+
+    run->check_ev.handler = NULL;
+    run->reconcile_ev.handler = NULL;
 }
 
 /* ================================================================== */
