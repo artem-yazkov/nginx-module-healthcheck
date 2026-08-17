@@ -233,6 +233,20 @@ _req_on_write(ngx_event_t  *wev)
     }
 
     size = ctx->send_data->last - ctx->send_data->pos;
+
+    /* pure TCP/UDP without match and nothing to send: success after connect */
+    if (size == 0
+        && (ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
+            || ctx->proto_type == NGX_HEALTHCHECK_PROTO_UDP)
+        && ctx->hc_stream && ctx->hc_stream->match == NULL)
+    {
+        if (wev->timer_set) {
+            ngx_del_timer(wev);
+        }
+        _req_finalize(ctx, NGX_OK);
+        return;
+    }
+
     sent = c->send(c, ctx->send_data->pos, size);
 
     if (sent == NGX_ERROR) {
@@ -248,6 +262,15 @@ _req_on_write(ngx_event_t  *wev)
                 ngx_del_timer(wev);
             }
             wev->handler = _req_empty_handler;
+
+            /* pure TCP/UDP without match: success right after connect+send */
+            if ((ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
+                 || ctx->proto_type == NGX_HEALTHCHECK_PROTO_UDP)
+                && ctx->hc_stream && ctx->hc_stream->match == NULL)
+            {
+                _req_finalize(ctx, NGX_OK);
+                return;
+            }
 
             ngx_add_timer(c->read, ctx->tmout_read);
 
@@ -439,6 +462,9 @@ _reqmng_udp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
     if (ctx->hc_stream && ctx->hc_stream->match && ctx->hc_stream->match->send.len) {
         req_data     = (char *)ctx->hc_stream->match->send.data;
         req_data_len = ctx->hc_stream->match->send.len;
+    } else if (ctx->hc_stream && ctx->hc_stream->match == NULL) {
+        /* pure connect-only: send nothing */
+        return 0;
     } else {
         req_data     = "nginx health check";
         req_data_len = ngx_strlen(req_data);
@@ -459,6 +485,9 @@ _reqmng_tcp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
     if (ctx->hc_stream && ctx->hc_stream->match && ctx->hc_stream->match->send.len) {
         req_data     = (char *)ctx->hc_stream->match->send.data;
         req_data_len = ctx->hc_stream->match->send.len;
+    } else if (ctx->hc_stream && ctx->hc_stream->match == NULL) {
+        /* pure connect-only: send nothing */
+        return 0;
     } else {
         req_data     = "nginx health check";
         req_data_len = ngx_strlen(req_data);
@@ -1058,15 +1087,6 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
     ctx->module_type   = request->module_type;
     ctx->log           = request->cycle->log;
     ctx->ssl           = request->ssl;
-    /*
-     * Default probe timeouts.  Previously 1s/200ms/200ms were far too
-     * aggressive and produced false downs on any non-local backend.
-     * 5s connect + 3s write/read is a reasonable baseline for healthchecks.
-     * (Full configurability via health_check timeout= would be a follow-up.)
-     */
-    ctx->tmout_conn    = 5000;
-    ctx->tmout_write   = 3000;
-    ctx->tmout_read    = 3000;
     ctx->u_on_complete = request->on_complete;
     ctx->u_data_ctx    = request->u_data_ctx;
     ctx->u_data_pool   = request->u_data_pool;
@@ -1092,6 +1112,18 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
 
     } else {
         goto failed;
+    }
+
+    /* timeout= applies to connect, write and read (default 5s) */
+    {
+        ngx_msec_t  t = 5000;
+
+        if (ctx->hc_http && ctx->hc_http->timeout) {
+            t = ctx->hc_http->timeout;
+        } else if (ctx->hc_stream && ctx->hc_stream->timeout) {
+            t = ctx->hc_stream->timeout;
+        }
+        ctx->tmout_conn = ctx->tmout_write = ctx->tmout_read = t;
     }
 
     /*
@@ -1188,20 +1220,36 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
     }
 
     send_size = ctx->req_generator(ctx, NULL, 0);
-    if (send_size == 0) {
+    /* send_size == 0 is valid for pure TCP/UDP connect-only (no match) */
+    if (send_size == 0
+        && !((ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
+              || ctx->proto_type == NGX_HEALTHCHECK_PROTO_UDP)
+             && ctx->hc_stream && ctx->hc_stream->match == NULL))
+    {
         ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
                       "ngx_healthcheck_reqmng_sent: can't generate request");
         goto failed;
     }
 
-    ctx->send_data = ngx_create_temp_buf(pool, send_size);
-    if (ctx->send_data == NULL) {
-        ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
-                      "ngx_healthcheck_reqmng_sent: can't create temporary buffer");
-        goto failed;
+    if (send_size > 0) {
+        ctx->send_data = ngx_create_temp_buf(pool, send_size);
+        if (ctx->send_data == NULL) {
+            ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                          "ngx_healthcheck_reqmng_sent: can't create temporary buffer");
+            goto failed;
+        }
+        ctx->send_data->last = ctx->send_data->pos
+                             + ctx->req_generator(ctx, ctx->send_data->pos, send_size);
+    } else {
+        /* empty buffer so _req_on_write sees size == 0 */
+        ctx->send_data = ngx_create_temp_buf(pool, 1);
+        if (ctx->send_data == NULL) {
+            ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                          "ngx_healthcheck_reqmng_sent: can't create temporary buffer");
+            goto failed;
+        }
+        /* pos == last → size 0 */
     }
-    ctx->send_data->last = ctx->send_data->pos
-                         + ctx->req_generator(ctx, ctx->send_data->pos, send_size);
 
     _req_start(ctx);
 
