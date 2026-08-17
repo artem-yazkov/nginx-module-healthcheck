@@ -1745,12 +1745,20 @@ ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size,
         goto done;
     }
 
+    if (ctx->timers == NULL) {
+        p = ngx_slprintf(p, last, "healthcheck shm: timers not ready\n");
+        goto done;
+    }
+
     ngx_memzero(probing, sizeof(probing));
-    r_in_progress = (ngx_int_t) ctx->reconcile_in_progress;
-    r_owner = ctx->reconcile_owner;
 
     peers = 0;
+    /* lock order: hash -> timers (same as all other multi-lock paths) */
     ngx_shmtx_lock(&h->mutex);
+    ngx_shmtx_lock(&ctx->timers->mutex);
+
+    r_in_progress = (ngx_int_t) ctx->reconcile_in_progress;
+    r_owner = ctx->reconcile_owner;
 
     /* pass 1: which workers currently own a peer */
     if (workers_ok) {
@@ -1812,6 +1820,7 @@ ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size,
     }
 
     if (p >= last) {
+        ngx_shmtx_unlock(&ctx->timers->mutex);
         ngx_shmtx_unlock(&h->mutex);
         goto truncated;
     }
@@ -1867,12 +1876,14 @@ ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size,
             }
 
             if (p >= last) {
+                ngx_shmtx_unlock(&ctx->timers->mutex);
                 ngx_shmtx_unlock(&h->mutex);
                 goto truncated;
             }
         }
     }
 
+    ngx_shmtx_unlock(&ctx->timers->mutex);
     ngx_shmtx_unlock(&h->mutex);
 
     if (peers == 0 && p < last) {
