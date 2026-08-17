@@ -273,7 +273,6 @@ _req_on_read(ngx_event_t  *rev)
     ngx_connection_t  *c;
     reqmng_ctx_t      *ctx;
     ssize_t            size, n;
-    size_t             len;
 
     c = rev->data;
     if (c == NULL || c->data == NULL) {
@@ -315,10 +314,8 @@ _req_on_read(ngx_event_t  *rev)
         }
 
         if (n == 0) {
-            len = (ctx->recv_data)
-                  ? (size_t) (ctx->recv_data->last - ctx->recv_data->pos)
-                  : 0;
-            _req_finalize(ctx, len > 0 ? NGX_OK : NGX_ERROR);
+            /* Clean close: OK for TCP/UDP; HTTP/gRPC re-check emptiness later. */
+            _req_finalize(ctx, NGX_OK);
             return;
         }
 
@@ -374,10 +371,15 @@ _req_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
     ctx->finalized = 1;
 
     ctx->result = rc;
+    /* Empty body: fail for HTTP/gRPC; keep OK for pure TCP/UDP connect-only. */
     if ((ctx->result == NGX_OK) &&
         (!ctx->recv_data || (ctx->recv_data->last == ctx->recv_data->pos)))
     {
-        ctx->result = NGX_DECLINED;
+        if (ctx->proto_type == NGX_HEALTHCHECK_PROTO_HTTP
+            || ctx->proto_type == NGX_HEALTHCHECK_PROTO_GRPC)
+        {
+            ctx->result = NGX_DECLINED;
+        }
     }
 
     /*
@@ -665,12 +667,8 @@ _reqmng_udp_on_complete(reqmng_ctx_t *ctx)
             _reqmng_udp_tcp_on_complete_check_match(ctx);
 
         } else if (ctx->hc_stream) {
-            if (ctx->recv_data) {
-                size_t    len  = ctx->recv_data->last - ctx->recv_data->pos;
-                ngx_str_t recv = { .len = len, .data = ctx->recv_data->pos };
-                ngx_str_t expect = ngx_string("Destination Unreachable");
-                ctx->result = ngx_healthcheck_strcasecmp_str(&recv, &expect) != 0 ? NGX_OK : NGX_ERROR;
-            } // OK otherwise
+            /* pure UDP (no match): any successful exchange counts as up */
+            ctx->result = NGX_OK;
         } else {
             ctx->result = NGX_ERROR;
         }
@@ -691,7 +689,8 @@ _reqmng_tcp_on_complete(reqmng_ctx_t *ctx)
             _reqmng_udp_tcp_on_complete_check_match(ctx);
 
         } else if (ctx->hc_stream) {
-            ctx->result = ctx->recv_data ? NGX_OK : NGX_ERROR;
+            /* pure TCP (no match): successful connect / clean close is enough */
+            ctx->result = NGX_OK;
         } else {
             ctx->result = NGX_ERROR;
         }
