@@ -307,9 +307,21 @@ _hc_http_is_peer_down(
 
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
-        ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name,
-                                                  (struct sockaddr *) peer->sockaddr,
-                                                  peer->socklen);
+        ngx_hc_peer_t    *hc_peer = NULL;
+
+        /* Primary lookup by name+sockaddr (insert key). */
+        if (peers->name) {
+            hc_peer = ngx_hc_lookup(ctx, peers->name,
+                                    (struct sockaddr *) peer->sockaddr,
+                                    peer->socklen);
+        }
+
+        /* Fallback by sockaddr only if name mismatches the insert-time key. */
+        if (hc_peer == NULL) {
+            hc_peer = ngx_hc_lookup_by_sockaddr(ctx,
+                                    (struct sockaddr *) peer->sockaddr,
+                                    peer->socklen);
+        }
 
         if (hc_peer) {
             down = hc_peer->down ? 1 : 0;
@@ -378,9 +390,24 @@ _hc_http_postconfiguration(ngx_conf_t *cf)
             }
         }
 
-        if (!ngx_healthcheck_uphc_insert(cf->pool, &hmc->upstreams_hcs, hc->upstream, hc)) {
-            ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "postconfiguration:: error with creation an internal index");
-            return NGX_ERROR;
+        /* Keep only the first health_check per upstream; warn and ignore the rest. */
+        {
+            ngx_array_t *existing = ngx_healthcheck_uphc_lookup(
+                                        &hmc->upstreams_hcs, hc->upstream);
+            if (existing && existing->nelts > 0) {
+                ngx_log_error(NGX_LOG_WARN, cf->log, 0,
+                              "\"health_check\" for upstream \"%V\" already "
+                              "defined; ignoring subsequent directive in %V:%ui",
+                              &hc->upstream->host, hc->cf_file, hc->cf_line);
+            } else if (!ngx_healthcheck_uphc_insert(cf->pool,
+                                                    &hmc->upstreams_hcs,
+                                                    hc->upstream, hc))
+            {
+                ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                              "postconfiguration:: error with creation an "
+                              "internal index");
+                return NGX_ERROR;
+            }
         }
         hc->regex_h1_header = hmc->regex_h1_header;
         hc->regex_h1_status = hmc->regex_h1_status;
@@ -1205,9 +1232,22 @@ _hc_stream_is_peer_down(
 
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
-        ngx_hc_peer_t    *hc_peer = ngx_hc_lookup(ctx, peers->name,
-                                                  (struct sockaddr *) peer->sockaddr,
-                                                  peer->socklen);
+        ngx_hc_peer_t    *hc_peer = NULL;
+
+        /* Primary lookup by name+sockaddr (insert key). */
+        if (peers->name) {
+            hc_peer = ngx_hc_lookup(ctx, peers->name,
+                                    (struct sockaddr *) peer->sockaddr,
+                                    peer->socklen);
+        }
+
+        /* Fallback by sockaddr only if name mismatches the insert-time key. */
+        if (hc_peer == NULL) {
+            hc_peer = ngx_hc_lookup_by_sockaddr(ctx,
+                                    (struct sockaddr *) peer->sockaddr,
+                                    peer->socklen);
+        }
+
         if (hc_peer) {
             down = hc_peer->down ? 1 : 0;
             ngx_hc_peer_release(ctx, hc_peer);
@@ -1258,10 +1298,24 @@ _hc_stream_postconfiguration(ngx_conf_t *cf)
             }
         }
 
-        if (!ngx_healthcheck_uphc_insert(cf->pool, &hmc->upstreams_hcs, hc->upstream, hc)) {
-            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                          "postconfiguration:: error with creation an internal index");
-            return NGX_ERROR;
+        /* Keep only the first health_check per upstream; warn and ignore the rest. */
+        {
+            ngx_array_t *existing = ngx_healthcheck_uphc_lookup(
+                                        &hmc->upstreams_hcs, hc->upstream);
+            if (existing && existing->nelts > 0) {
+                ngx_log_error(NGX_LOG_WARN, cf->log, 0,
+                              "\"health_check\" for upstream \"%V\" already "
+                              "defined; ignoring subsequent directive in %V:%ui",
+                              &hc->upstream->host, hc->cf_file, hc->cf_line);
+            } else if (!ngx_healthcheck_uphc_insert(cf->pool,
+                                                    &hmc->upstreams_hcs,
+                                                    hc->upstream, hc))
+            {
+                ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                              "postconfiguration:: error with creation an "
+                              "internal index");
+                return NGX_ERROR;
+            }
         }
     }
 
