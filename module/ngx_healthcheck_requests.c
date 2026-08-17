@@ -1076,73 +1076,235 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
     }
 }
 
+#define NGX_HC_H2_DATA           0x0
+#define NGX_HC_H2_HEADERS        0x1
+#define NGX_HC_H2_SETTINGS       0x4
+#define NGX_HC_H2_PING           0x6
+#define NGX_HC_H2_GOAWAY         0x7
+#define NGX_HC_H2_WINDOW_UPDATE  0x8
+
+#define NGX_HC_GRPC_SERVING      1
+
+static const u_char *
+_reqmng_grpc_read_varint(const u_char *p, const u_char *end, uint64_t *out)
+{
+    uint64_t    v = 0;
+    ngx_uint_t  shift = 0;
+
+    while (p < end && shift < 64) {
+        u_char b = *p++;
+
+        v |= (uint64_t) (b & 0x7f) << shift;
+        if ((b & 0x80) == 0) {
+            *out = v;
+            return p;
+        }
+        shift += 7;
+    }
+
+    return NULL;
+}
+
+
+static ngx_int_t
+_reqmng_grpc_parse_serving(const u_char *msg, size_t msg_len, ngx_int_t *serving)
+{
+    const u_char *p = msg;
+    const u_char *end = msg + msg_len;
+
+    while (p < end) {
+        uint64_t    key, val, flen;
+        ngx_uint_t  field, wire;
+
+        p = _reqmng_grpc_read_varint(p, end, &key);
+        if (p == NULL) {
+            return NGX_ERROR;
+        }
+
+        field = (ngx_uint_t) (key >> 3);
+        wire  = (ngx_uint_t) (key & 0x7);
+
+        if (wire == 0) {
+            p = _reqmng_grpc_read_varint(p, end, &val);
+            if (p == NULL) {
+                return NGX_ERROR;
+            }
+            if (field == 1) {
+                *serving = (ngx_int_t) val;
+                return NGX_OK;
+            }
+
+        } else if (wire == 2) {
+            p = _reqmng_grpc_read_varint(p, end, &flen);
+            if (p == NULL || (size_t) (end - p) < flen) {
+                return NGX_ERROR;
+            }
+            p += flen;
+
+        } else if (wire == 5) {
+            if ((size_t) (end - p) < 4) {
+                return NGX_ERROR;
+            }
+            p += 4;
+
+        } else if (wire == 1) {
+            if ((size_t) (end - p) < 8) {
+                return NGX_ERROR;
+            }
+            p += 8;
+
+        } else {
+            return NGX_ERROR;
+        }
+    }
+
+    return NGX_ERROR;
+}
+
+
+/* -1 not found, 1 = grpc-status 0, 0 = non-zero status */
+static ngx_int_t
+_reqmng_grpc_scan_trailers(const u_char *payload, size_t len)
+{
+    static const u_char key[] = "grpc-status";
+    const u_char       *found, *q, *end;
+    size_t              i, klen = sizeof(key) - 1;
+    ngx_int_t           code;
+
+    if (len < klen + 1) {
+        return -1;
+    }
+
+    found = NULL;
+    for (i = 0; i + klen <= len; i++) {
+        if (ngx_memcmp(payload + i, key, klen) == 0) {
+            found = payload + i + klen;
+            break;
+        }
+    }
+    if (found == NULL) {
+        return -1;
+    }
+
+    end = payload + len;
+    q = found;
+    while (q < end && q < found + 6) {
+        if (*q >= '0' && *q <= '9') {
+            code = 0;
+            while (q < end && *q >= '0' && *q <= '9' && code < 1000) {
+                code = code * 10 + (*q - '0');
+                q++;
+            }
+            return (code == 0) ? 1 : 0;
+        }
+        q++;
+    }
+
+    return -1;
+}
+
+
 static void
 _reqmng_grpc_on_complete(reqmng_ctx_t *ctx)
 {
-    if (ctx->result == NGX_OK) {
-        size_t  len = ctx->recv_data->last - ctx->recv_data->pos;
-        u_char *buf = ctx->recv_data->pos;
+    size_t     len, off;
+    u_char    *buf;
+    ngx_int_t  serving, trailer_ok;
+    uint32_t   flen, sid;
+    u_char     ftype;
 
-        size_t    ichar = 0;
-        ngx_int_t serving = -1;
-
-        /* Skip HTTP/2 connection preface if present (server should not send it,
-           but be tolerant if client buffer still has leftover). */
-        static const unsigned char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-        if (len >= 24 && memcmp(buf, preface, 24) == 0) {
-            ichar = 24;
-        }
-
-        while (ichar + 9 <= len) {
-            uint32_t flen = ((uint32_t)buf[ichar] << 16) |
-                            ((uint32_t)buf[ichar + 1] << 8) |
-                            (uint32_t)buf[ichar + 2];
-            unsigned char ftype = buf[ichar + 3];
-
-            if (flen > 16384) {
-                break;
-            }
-            if (ichar + 9 + flen > len) {
-                break; /* incomplete frame */
-            }
-            /* DATA frame (type 0x00) */
-            if (ftype == 0x00) {
-                const unsigned char *p = buf + ichar + 9;
-                size_t plen = flen;
-
-                /* Need at least: 1 + 4 + 2 = 7 bytes for 08 <status> */
-                if (plen >= 7 && p[0] == 0x00) {
-                    uint32_t msg_len = ((uint32_t)p[1] << 24) |
-                                       ((uint32_t)p[2] << 16) |
-                                       ((uint32_t)p[3] << 8) |
-                                       (uint32_t)p[4];
-                    if (5 + msg_len <= plen && msg_len >= 2 && p[5] == 0x08) {
-                        serving = (ngx_int_t)p[6]; /* serving byte */
-                        break;
-                    }
-                }
-
-                /* Fallback: scan for protobuf pattern 08 <status> in this frame */
-                for (size_t k = 0; k + 1 < plen; k++) {
-                    if (p[k] == 0x08 && p[k + 1] <= 3) {
-                        serving = (int)p[k + 1];
-                        break;
-                    }
-                }
-            }
-            ichar += 9 + flen;
-        }
-        ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
-                      "_reqmng_grpc_on_complete:: grpc serving status=%i from %V",
-                      serving, &ctx->conn_name);
-
-        ctx->result = (serving == 1) ? NGX_OK : NGX_ERROR;
-        _reqmng_on_complete(ctx);
-    } else {
-        ngx_log_error(NGX_LOG_ERR, ctx->log, 0, "_reqmng_grpc_on_complete:: %V failed, result=%i",
+    if (ctx->result != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                      "_reqmng_grpc_on_complete:: %V failed, result=%i",
                       &ctx->conn_name, ctx->result);
         _reqmng_on_complete(ctx);
+        return;
     }
+
+    if (ctx->recv_data == NULL
+        || ctx->recv_data->last <= ctx->recv_data->pos)
+    {
+        ctx->result = NGX_ERROR;
+        _reqmng_on_complete(ctx);
+        return;
+    }
+
+    buf = ctx->recv_data->pos;
+    len = (size_t) (ctx->recv_data->last - ctx->recv_data->pos);
+    off = 0;
+    serving = -1;
+    trailer_ok = -1;
+
+    if (len >= 24
+        && ngx_memcmp(buf, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0)
+    {
+        off = 24;
+    }
+
+    while (off + 9 <= len) {
+        flen = ((uint32_t) buf[off] << 16)
+             | ((uint32_t) buf[off + 1] << 8)
+             |  (uint32_t) buf[off + 2];
+        ftype = buf[off + 3];
+        sid   = ((uint32_t) buf[off + 5] << 24)
+              | ((uint32_t) buf[off + 6] << 16)
+              | ((uint32_t) buf[off + 7] << 8)
+              |  (uint32_t) buf[off + 8];
+        sid &= 0x7fffffff;
+
+        off += 9;
+
+        if (flen > 16384 || off + flen > len) {
+            break;
+        }
+
+        if (ftype == NGX_HC_H2_SETTINGS
+            || ftype == NGX_HC_H2_WINDOW_UPDATE
+            || ftype == NGX_HC_H2_PING
+            || ftype == NGX_HC_H2_GOAWAY)
+        {
+            off += flen;
+            continue;
+        }
+
+        if (ftype == NGX_HC_H2_DATA && sid == 1 && serving < 0) {
+            const u_char *p = buf + off;
+            uint32_t      msg_len;
+
+            if (flen >= 5 && p[0] == 0x00) {
+                msg_len = ((uint32_t) p[1] << 24)
+                        | ((uint32_t) p[2] << 16)
+                        | ((uint32_t) p[3] << 8)
+                        |  (uint32_t) p[4];
+                if (5 + msg_len <= flen) {
+                    (void) _reqmng_grpc_parse_serving(p + 5, msg_len, &serving);
+                }
+            }
+            off += flen;
+            continue;
+        }
+
+        if (ftype == NGX_HC_H2_HEADERS && sid == 1 && trailer_ok < 0) {
+            trailer_ok = _reqmng_grpc_scan_trailers(buf + off, flen);
+            off += flen;
+            continue;
+        }
+
+        off += flen;
+    }
+
+    ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
+                  "_reqmng_grpc_on_complete:: serving=%i trailer_ok=%i from %V",
+                  serving, trailer_ok, &ctx->conn_name);
+
+    /* UP only when status == SERVING; non-zero grpc-status trailer => DOWN */
+    if (serving == NGX_HC_GRPC_SERVING && trailer_ok != 0) {
+        ctx->result = NGX_OK;
+    } else {
+        ctx->result = NGX_ERROR;
+    }
+
+    _reqmng_on_complete(ctx);
 }
 
 ngx_int_t
