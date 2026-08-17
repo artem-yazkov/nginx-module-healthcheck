@@ -19,6 +19,7 @@
 
   - `interval` — период между проверками
   - `jitter` — случайная добавка к интервалу (для размазывания нагрузки)
+  - `timeout` — единый таймаут probe на connect / write / read (по умолчанию `5s`)
   - `fails` — сколько подряд неудачных проверок нужно, чтобы пометить peer down
   - `passes` — сколько подряд успешных проверок нужно, чтобы вернуть peer в up
   - `mandatory` — peer при первом появлении стартует в состоянии **down** (пока не пройдёт успешные проверки)
@@ -29,6 +30,9 @@
 
   - HTTP: `status` (коды/диапазоны, отрицание), `header` (наличие/отсутствие, = / != / \~ / !\~), `body` (= / != / \~ / !\~)
   - STREAM: `send` (что отправить) + один или несколько `expect` (= / != / \~ / !\~)
+  - STREAM **без** `match` (pure TCP/UDP): success сразу после connect, без отправки данных и без ожидания ответа/close
+
+- **Один `health_check` на upstream** — если для одного upstream указано несколько директив, используется только **первая**; последующие игнорируются с предупреждением в error log.
 
 - **Отчёт о состоянии** (`health_check_report`) — компактный текстовый дамп SHM-зоны: размер, peers, generation, per-worker counters (checks/walks) и активность `[p]`/`[r]`, список peer’ов.
 
@@ -80,10 +84,10 @@ stream {
 - STREAM — `server`
 
 **Синтаксис (HTTP):**\
-`health_check type=... [interval=...] [jitter=...] [fails=...] [passes=...] [mandatory] [port=...] [uri=...] [match=имя];`
+`health_check type=... [interval=...] [jitter=...] [timeout=...] [fails=...] [passes=...] [mandatory] [port=...] [uri=...] [match=имя];`
 
 **Синтаксис (STREAM):**\
-`health_check type=... upstream=имя [interval=...] [jitter=...] [fails=...] [passes=...] [mandatory] [port=...] [match=имя];`
+`health_check type=... upstream=имя [interval=...] [jitter=...] [timeout=...] [fails=...] [passes=...] [mandatory] [port=...] [match=имя];`
 
 Основная директива, включающая проверки для peer’ов соответствующего upstream’а.
 
@@ -94,11 +98,12 @@ stream {
 | `type` | Протокол проверки | **обязательный** | HTTP: `http` / `https` / `grpc` / `grpcs`<br>STREAM: `tcp` / `tls` / `udp` |
 | `interval` | Интервал между проверками | `5s` | Поддерживается синтаксис времени nginx (`1s`, `500ms`, `2m` …) |
 | `jitter` | Случайная добавка к `interval` | `0` | Уменьшает синхронизацию проверок между peer’ами/worker’ами |
+| `timeout` | Таймаут одной probe-фазы (connect, write и read) | `5s` | Одно значение на все фазы; синтаксис времени nginx |
 | `fails` | Число подряд неудачных проверок → peer **down** | `1` |  |
 | `passes` | Число подряд успешных проверок → peer **up** | `1` |  |
 | `mandatory` | Флаг (без значения) | отсутствует | Новый peer стартует в состоянии **down** |
 | `port` | Порт, на который идёт probe | порт peer’а из upstream | Позволяет проверять отдельный health-порт |
-| `match` | Имя блока `match` | — | Если не указан — для HTTP/HTTPS/gRPC используется упрощённая логика (успешный connect + для HTTP — 2xx и т.п., для gRPC — SERVING) |
+| `match` | Имя блока `match` | — | Если не указан: HTTP/HTTPS — упрощённая логика (2xx/3xx и т.п.), gRPC — SERVING; STREAM TCP/UDP — pure connect-only (см. ниже) |
 
 #### Параметры только HTTP
 
@@ -116,6 +121,11 @@ stream {
 
 - В HTTP директива ставится в `location`, в котором есть `proxy_pass` на именованный upstream. Модуль находит этот upstream и подписывается на его peer’ы.
 - В STREAM директива ставится в `server` и **обязательно** указывает `upstream=...`.
+- На один upstream допускается фактически **один** `health_check`: при нескольких директивах для того же upstream используется только первая, остальные пишут `WARN` в error log и игнорируются.
+
+**Pure TCP/UDP (STREAM без `match`):**
+
+Если `match` не задан, проверка считается успешной сразу после TCP-handshake (для `tcp`/`tls`) или после «connect» сокета (для `udp`). Данные не отправляются, ответа и close не ждут. Удобно для сценария «порт открыт».
 
 **Примеры:**
 
@@ -123,7 +133,7 @@ stream {
 # HTTP
 location /api {
     proxy_pass http://backend;
-    health_check type=http interval=2s fails=3 passes=2 match=m_ok mandatory;
+    health_check type=http interval=2s timeout=3s fails=3 passes=2 match=m_ok mandatory;
 }
 
 location /grpc {
@@ -131,11 +141,18 @@ location /grpc {
     health_check type=grpc interval=5s;
 }
 
-# STREAM
+# STREAM: с match
 server {
     listen 12345;
     proxy_pass backend_stream;
     health_check type=tcp interval=3s fails=2 passes=2 match=m_tcp upstream=backend_stream;
+}
+
+# STREAM: pure connect-only (без match)
+server {
+    listen 12346;
+    proxy_pass backend_stream;
+    health_check type=tcp interval=5s timeout=2s upstream=backend_stream;
 }
 ```
 
@@ -186,7 +203,7 @@ match m_healthy {
 
 #### STREAM-блок `match`
 
-`send "данные";` — что отправить peer’у (обязательно для содержательных проверок).
+`send "данные";` — что отправить peer’у (если `match` задан и нужен обмен данными).
 
 `expect = "строка";`\
 `expect != "строка";`\
@@ -194,6 +211,8 @@ match m_healthy {
 `expect !~ regex;`
 
 Можно указать несколько `expect` — все должны выполниться.
+
+Если `health_check` **без** `match`, блок не нужен: pure TCP/UDP connect-only (см. выше).
 
 **Пример:**
 
@@ -344,6 +363,9 @@ peers:
 | **MP** | multi-peer upstream (один up, один down) |
 | **I** | `interval=` (значение в отчёте + относительная частота probe’ов) |
 | **J** | `jitter=` (значение видно в SHM-отчёте) |
+| **CO** | pure TCP connect-only (без `match`): открытый порт → UP, закрытый → DOWN |
+| **T** | `timeout=` (единый таймаут probe; smoke — peer остаётся UP) |
+| **X** | несколько `health_check` на один upstream: используется первый, в error log — `ignoring subsequent` |
 
 Проверки идут двумя способами:
 * через клиентский запрос к location/server (curl / nc) — ожидается 2xx или 502/503;
