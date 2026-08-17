@@ -164,6 +164,7 @@ ngx_healthcheck_uphc_lookup_by_name(ngx_rbtree_t *tree, ngx_str_t *name,
 
 extern ngx_module_t ngx_http_healthcheck_module;
 extern ngx_module_t ngx_http_proxy_module;
+extern ngx_module_t ngx_stream_healthcheck_module;
 ngx_uint_t          ngx_http_generation;   /* postconfig / reload counter */
 
 
@@ -390,11 +391,6 @@ _hc_http_postconfiguration(ngx_conf_t *cf)
     ngx_http_healthcheck_add_peer     = _hc_http_add_peer;
     ngx_http_healthcheck_is_peer_down = _hc_http_is_peer_down;
 
-    /*
-     * Create the SHM zone only when something will actually use it:
-     *   - at least one health_check directive, or
-     *   - stress mode enabled.
-     */
     {
         ngx_uint_t need_shm = (hmc->healthchecks.nelts > 0);
 #if (NGX_HEALTHCHECK_STRESS)
@@ -406,6 +402,25 @@ _hc_http_postconfiguration(ngx_conf_t *cf)
             ngx_str_t  zname = hmc->shm_name.len
                                ? hmc->shm_name
                                : (ngx_str_t) ngx_string("http_healthcheck_zone");
+
+            {
+                ngx_healthcheck_stream_main_t *smc =
+                    ngx_stream_conf_get_module_main_conf(cf,
+                                                        ngx_stream_healthcheck_module);
+                if (smc) {
+                    ngx_str_t  szname = smc->shm_name.len
+                                        ? smc->shm_name
+                                        : (ngx_str_t) ngx_string("stream_healthcheck_zone");
+                    if (ngx_healthcheck_strcasecmp_str(&zname, &szname) == 0) {
+                        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                                      "health_check_shm zone name \"%V\" conflicts "
+                                      "with stream healthcheck zone",
+                                      &zname);
+                        return NGX_ERROR;
+                    }
+                }
+            }
+
             size_t     zsize = (hmc->shm_size ? hmc->shm_size : (size_t) 1024 * 1024)
                                + ngx_http_generation * ngx_pagesize;
 
@@ -578,6 +593,9 @@ _hc_http_directive_health_check_stress(ngx_conf_t *cf, ngx_command_t *cmd, void 
             if (n <= 0) {
                 return "incorrect value for \"peers\" argument";
             }
+            if (n > 65536) {
+                return "\"peers\" is too large (max 65536)";
+            }
             mc->stress.peers = (ngx_uint_t) n;
 
         } else if (!ngx_strcmp_ntchar(&key, "delay")) {
@@ -670,7 +688,10 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         }
 
         if (!ngx_strcmp_ntchar(&key, "interval")) {
-            if (!val.len || (hc->interval = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
+            if (!val.len
+                || (hc->interval = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR
+                || hc->interval == 0)
+            {
                 return "incorrect value for \"interval\" argument";
             }
         } else if (!ngx_strcmp_ntchar(&key, "jitter")) {
@@ -678,12 +699,18 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                 return "incorrect value for \"jitter\" argument";
             }
         } else if (!ngx_strcmp_ntchar(&key, "fails")) {
-            if (!val.len || (hc->fails = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
-                return "incorrect value for \"fails\" argument";
+            if (!val.len
+                || (hc->fails = ngx_atoi(val.data, val.len)) == (ngx_uint_t) NGX_ERROR
+                || hc->fails == 0)
+            {
+                return "incorrect value for \"fails\" argument (must be >= 1)";
             }
         } else if (!ngx_strcmp_ntchar(&key, "passes")) {
-            if (!val.len || (hc->passes = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
-                return "incorrect value for \"passes\" argument";
+            if (!val.len
+                || (hc->passes = ngx_atoi(val.data, val.len)) == (ngx_uint_t) NGX_ERROR
+                || hc->passes == 0)
+            {
+                return "incorrect value for \"passes\" argument (must be >= 1)";
             }
         } else if (!ngx_strcmp_ntchar(&key, "uri") && val.len) {
             if (!val.len || ngx_strdup_ntchar(cf->pool, &hc->uri, (char *)val.data) == NGX_ERROR) {
@@ -699,8 +726,12 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                 return "incorrect value/processing error for \"match\" directive";
             }
         } else if (!ngx_strcmp_ntchar(&key, "port")) {
-            if (!val.len || (hc->port = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
-                return "incorrect value for \"port\" argument";
+            if (!val.len
+                || (hc->port = ngx_atoi(val.data, val.len)) == (ngx_uint_t) NGX_ERROR
+                || hc->port == 0
+                || hc->port > 65535)
+            {
+                return "\"port\" must be in range 1..65535";
             }
         } else if (!ngx_strcmp_ntchar(&key, "type")) {
             if (val.len && !ngx_strcmp_ntchar(&val, "http")) {
@@ -741,11 +772,12 @@ _hc_http_directive_match_status(ngx_conf_t *cf, ngx_healthcheck_http_match_t *co
     ngx_uint_t iarg = flnot ? 2 : 1;
     uint32_t   vlmin = 0, vlmax = 0;
     for (; iarg < cf->args->nelts; iarg++) {
-        size_t len = strspn((char *)params[iarg].data, "0123456789-");
-        if (!len && (len != params[iarg].len) && (len > (3 + 1 + 3))) {
+        size_t len = strspn((char *) params[iarg].data, "0123456789-");
+        /* must be pure digits/dashes, non-empty, and fit "999-999" */
+        if (len == 0 || len != params[iarg].len || len > 7) {
             return "unexpected arguments for \"status\" directive";
         }
-        int scanned = sscanf((char *)params[iarg].data, "%u-%u", &vlmin, &vlmax);
+        int scanned = sscanf((char *) params[iarg].data, "%u-%u", &vlmin, &vlmax);
         if (scanned == 1) {
             vlmax = vlmin;
         }
@@ -967,7 +999,11 @@ _hc_http_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         return "memory allocation error at \"match\" directive handler";
     }
     ngx_memzero(match, sizeof(ngx_healthcheck_http_match_t));
-    ngx_strdup_ntchar(cf->pool, &match->name, (char *)(((ngx_str_t *)cf->args->elts)[1]).data);
+    if (ngx_strdup_ntchar(cf->pool, &match->name,
+                          (char *) (((ngx_str_t *) cf->args->elts)[1]).data) != NGX_OK)
+    {
+        return "memory allocation error at \"match\" directive handler";
+    }
 
     ngx_array_init(&match->stat_codes_min, cf->pool, 16, sizeof(ngx_uint_t));
     ngx_array_init(&match->stat_codes_max, cf->pool, 16, sizeof(ngx_uint_t));
@@ -1223,7 +1259,9 @@ _hc_stream_postconfiguration(ngx_conf_t *cf)
         }
 
         if (!ngx_healthcheck_uphc_insert(cf->pool, &hmc->upstreams_hcs, hc->upstream, hc)) {
-            ngx_log_error(NGX_LOG_EMERG, cf->log, 0, "postconfiguration:: error with creation an internal index");
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                          "postconfiguration:: error with creation an internal index");
+            return NGX_ERROR;
         }
     }
 
@@ -1231,11 +1269,6 @@ _hc_stream_postconfiguration(ngx_conf_t *cf)
     ngx_stream_healthcheck_add_peer     = _hc_stream_add_peer;
     ngx_stream_healthcheck_is_peer_down = _hc_stream_is_peer_down;
 
-    /*
-     * Create the SHM zone only when something will actually use it:
-     *   - at least one health_check directive, or
-     *   - stress mode enabled.
-     */
     {
         ngx_uint_t need_shm = (hmc->healthchecks.nelts > 0);
 #if (NGX_HEALTHCHECK_STRESS)
@@ -1247,6 +1280,24 @@ _hc_stream_postconfiguration(ngx_conf_t *cf)
             ngx_str_t  zname = hmc->shm_name.len
                                ? hmc->shm_name
                                : (ngx_str_t) ngx_string("stream_healthcheck_zone");
+
+            {
+                ngx_healthcheck_http_main_t *hmc_http =
+                    ngx_http_conf_get_module_main_conf(cf,
+                                                      ngx_http_healthcheck_module);
+                if (hmc_http) {
+                    ngx_str_t  hzname = hmc_http->shm_name.len
+                                        ? hmc_http->shm_name
+                                        : (ngx_str_t) ngx_string("http_healthcheck_zone");
+                    if (ngx_healthcheck_strcasecmp_str(&zname, &hzname) == 0) {
+                        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                                      "health_check_shm zone name \"%V\" conflicts "
+                                      "with http healthcheck zone",
+                                      &zname);
+                        return NGX_ERROR;
+                    }
+                }
+            }
 
             size_t     zsize = (hmc->shm_size ? hmc->shm_size : (size_t) 1024 * 1024)
                                + ngx_stream_generation * ngx_pagesize;
@@ -1364,6 +1415,9 @@ _hc_stream_directive_health_check_stress(ngx_conf_t *cf, ngx_command_t *cmd, voi
             ngx_int_t n = ngx_atoi(val.data, val.len);
             if (n <= 0) {
                 return "incorrect value for \"peers\" argument";
+            }
+            if (n > 65536) {
+                return "\"peers\" is too large (max 65536)";
             }
             mc->stress.peers = (ngx_uint_t) n;
 
@@ -1510,7 +1564,10 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
                 return "incorrect value for \"type\" argument: should be udp/tcp/tls on STREAM context";
             }
         } else if (!ngx_strcmp_ntchar(&key, "interval")) {
-            if (!val.len || (hc->interval = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR) {
+            if (!val.len
+                || (hc->interval = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR
+                || hc->interval == 0)
+            {
                 return "incorrect value for \"interval\" argument";
             }
         } else if (!ngx_strcmp_ntchar(&key, "jitter")) {
@@ -1518,12 +1575,18 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
                 return "incorrect value for \"jitter\" argument";
             }
         } else if (!ngx_strcmp_ntchar(&key, "fails")) {
-            if (!val.len || (hc->fails = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
-                return "incorrect value for \"fails\" argument";
+            if (!val.len
+                || (hc->fails = ngx_atoi(val.data, val.len)) == (ngx_uint_t) NGX_ERROR
+                || hc->fails == 0)
+            {
+                return "incorrect value for \"fails\" argument (must be >= 1)";
             }
         } else if (!ngx_strcmp_ntchar(&key, "passes")) {
-            if (!val.len || (hc->passes = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
-                return "incorrect value for \"passes\" argument";
+            if (!val.len
+                || (hc->passes = ngx_atoi(val.data, val.len)) == (ngx_uint_t) NGX_ERROR
+                || hc->passes == 0)
+            {
+                return "incorrect value for \"passes\" argument (must be >= 1)";
             }
         } else if (!ngx_strcmp_ntchar(&key, "mandatory")) {
             if (val.len) {
@@ -1531,8 +1594,12 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
             }
             hc->mandatory = 1;
         } else if (!ngx_strcmp_ntchar(&key, "port")) {
-            if (!val.len || (hc->port = ngx_atoi(val.data, val.len)) == (ngx_uint_t)NGX_ERROR) {
-                return "incorrect value for \"port\" argument";
+            if (!val.len
+                || (hc->port = ngx_atoi(val.data, val.len)) == (ngx_uint_t) NGX_ERROR
+                || hc->port == 0
+                || hc->port > 65535)
+            {
+                return "\"port\" must be in range 1..65535";
             }
         } else if (!ngx_strcmp_ntchar(&key, "match")) {
             if (!val.len || ngx_strdup_ntchar(cf->pool, &hc->match_name, (char *)val.data) == NGX_ERROR) {
@@ -1638,11 +1705,12 @@ _hc_stream_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     if (!match) {
         return "memory allocation error at \"match\" directive handler";
     }
-    /* must use stream match size: array elements are stream_match_t;
-     * zeroing with http_match_t size overflows into neighbouring slots
-     * and corrupts later match names (e.g. m_s05 "not found"). */
+
     ngx_memzero(match, sizeof(ngx_healthcheck_stream_match_t));
-    ngx_strdup_ntchar(cf->pool, &match->name, (char *)(((ngx_str_t *)cf->args->elts)[1]).data);
+    if (ngx_strdup_ntchar(cf->pool, &match->name,
+                          (char *) (((ngx_str_t *) cf->args->elts)[1]).data) != NGX_OK) {
+        return "memory allocation error at \"match\" directive handler";
+    }
 
     ngx_array_init(&match->expect,     cf->pool, 16, sizeof(ngx_str_t));
     ngx_array_init(&match->expect_re,  cf->pool, 16, sizeof(ngx_regex_t *));
