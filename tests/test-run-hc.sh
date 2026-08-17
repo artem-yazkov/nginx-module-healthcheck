@@ -692,7 +692,39 @@ peer_expect_down "G05 grpc SERVICE_UNKNOWN" 18135
 
 check_nginx_alive "jitter/interval/multi/closed/grpc3"
 
+echo ""
+echo "--- Pure TCP connect-only / timeout= / multi-HC ---"
 
+# CO01: pure TCP no match, open port -> UP (success right after connect)
+peer_expect_up "CO01 pure TCP connect-only open port" 19140
+stream_tcp_expect_up "CO01 pure TCP client" 19040 "CO01-PURE-TCP-OK"
+
+# CO02: pure TCP no match, closed port -> DOWN
+peer_expect_down "CO02 pure TCP connect-only closed port" 19198
+out=$(echo "ping" | nc -w 2 127.0.0.1 19041 2>/dev/null || true)
+if [[ -z "$out" || "$out" != *"CO01-PURE-TCP-OK"* ]]; then
+    log_ok "CO02 pure TCP closed port client (no response)"
+else
+    log_fail "CO02 pure TCP closed port client unexpectedly got: '$out'"
+fi
+
+# T01: HTTP timeout=2s, healthy backend -> UP
+http_expect_up "T01 HTTP timeout=2s" "/t01" "T01-TIMEOUT-OK"
+
+# T02: STREAM pure TCP timeout=1s, open port -> UP
+peer_expect_up "T02 STREAM timeout=1s pure TCP" 19140
+stream_tcp_expect_up "T02 STREAM timeout=1s client" 19042 "CO01-PURE-TCP-OK"
+
+# X01: multi health_check on same upstream - first wins (match 200) -> UP
+http_expect_up "X01 multi-HC first wins" "/x01" "X01-MULTI-HC-OK"
+# warning about ignored second directive should appear in error log
+if grep -q 'already defined; ignoring subsequent' "$ERROR_LOG" 2>/dev/null; then
+    log_ok "X01 multi-HC ignore warning in error log"
+else
+    log_fail "X01 multi-HC expected 'ignoring subsequent' warning in error log"
+fi
+
+check_nginx_alive "connect-only/timeout/multi-HC"
 
 echo ""
 echo "--- HTTP scenarios (curl -> :18080) ---"
