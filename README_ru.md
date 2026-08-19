@@ -342,7 +342,7 @@ peers:
 
 ## Limitations
 
-Известные ограничения модуля. Это не баги конфигурации, а текущие границы дизайна.
+Известные ограничения модуля, текущие границы дизайна.
 
 ### Конфигурация и модель проверок
 
@@ -355,7 +355,7 @@ peers:
 ### Probe / протоколы
 
 - **TLS на стороне probe базовый.**
-  Используется `SSL_VERIFY_NONE`, нет client certificate, нет настройки CA / verify depth / cipher suite специально для healthcheck. Для mutual TLS или строгой проверки сертификата бэкенда модуль пока не подходит.
+  Используется `SSL_VERIFY_NONE`, нет client certificate, нет настройки CA / verify depth / cipher suite специально для healthcheck.
 
 - **gRPC — минимальный клиент, не полный HTTP/2 стек.**
   Разбираются фреймы DATA/HEADERS на stream 1, protobuf `HealthCheckResponse.status`, опционально literal `grpc-status` в trailers.
@@ -374,7 +374,6 @@ peers:
 
 - **Зависший или очень долгий probe держит peer.**
   Ownership снимается принудительно только если worker мёртв (`kill(pid,0) → ESRCH`).
-  Живой worker с «залипшим» probe продолжает держать peer: другие worker’ы его не проверяют, пока probe не завершится или процесс не умрёт.
   Это сознательный компромисс ради отсутствия use-after-free.
 
 - **Pure lookup refs никогда не force-clear’ятся.**
@@ -385,13 +384,6 @@ peers:
 
 - **Отчёт `health_check_report` ограничен буфером ~64 KiB.**
   При очень большом числе peer’ов список обрезается.
-
-### Прочее
-
-- **Нет отдельной интеграции с passive `max_fails`.**
-  Модуль отдаёт active-статус через `is_peer_down`; политику смешивания с passive-логикой upstream задаёт сам nginx/конфиг.
-
-- **Unix/abstract sockets** формально поддерживаются через `sockaddr`+`socklen`, но отдельно не выверялись на всех edge-case’ах abstract-имён.
 
 ---
 
@@ -435,7 +427,7 @@ peers:
 * через клиентский запрос к location/server (curl / nc) — ожидается 2xx или 502/503;
 * напрямую по SHM-отчёту (`health_check_report`) — поле `down=0|1`.
 
-Runner также следит за живостью nginx (master/worker) и немедленно прерывает прогон при падении.
+Runner также следит за состоянием nginx (master/worker) и немедленно прерывает прогон при падении.
 
 ### Как запускать
 
