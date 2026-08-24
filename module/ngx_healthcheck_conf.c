@@ -428,28 +428,7 @@ _hc_http_postconfiguration(ngx_conf_t *cf)
         }
 #endif
         if (need_shm) {
-            ngx_str_t  zname = hmc->shm_name.len
-                               ? hmc->shm_name
-                               : (ngx_str_t) ngx_string("http_healthcheck_zone");
-
-            {
-                ngx_healthcheck_stream_main_t *smc =
-                    ngx_stream_conf_get_module_main_conf(cf,
-                                                        ngx_stream_healthcheck_module);
-                if (smc) {
-                    ngx_str_t  szname = smc->shm_name.len
-                                        ? smc->shm_name
-                                        : (ngx_str_t) ngx_string("stream_healthcheck_zone");
-                    if (ngx_healthcheck_strcasecmp_str(&zname, &szname) == 0) {
-                        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                                      "health_check_shm zone name \"%V\" conflicts "
-                                      "with stream healthcheck zone",
-                                      &zname);
-                        return NGX_ERROR;
-                    }
-                }
-            }
-
+            ngx_str_t  zname = ngx_string("http_healthcheck_zone");
             size_t     zsize = (hmc->shm_size ? hmc->shm_size : (size_t) 1024 * 1024)
                                + ngx_http_generation * ngx_pagesize;
 
@@ -573,14 +552,12 @@ _hc_http_directive_health_check_shm(ngx_conf_t *cf, ngx_command_t *cmd, void *co
             key = params[iarg];
         }
 
-        if (!ngx_strcmp_ntchar(&key, "name")) {
-            if (!val.len || ngx_strdup_ntchar(cf->pool, &mc->shm_name, (char *)val.data) == NGX_ERROR) {
-                return "incorrect value for \"name\" argument";
-            }
-        } else if (!ngx_strcmp_ntchar(&key, "size")) {
+        if (!ngx_strcmp_ntchar(&key, "size")) {
             if (!val.len || (mc->shm_size = (size_t)ngx_parse_size(&val)) == (size_t)NGX_ERROR) {
                 return "incorrect value for \"size\" argument";
             }
+        } else {
+            return "invalid parameter for \"health_check_shm\"";
         }
     }
 
@@ -1343,28 +1320,7 @@ _hc_stream_postconfiguration(ngx_conf_t *cf)
         }
 #endif
         if (need_shm) {
-            ngx_str_t  zname = hmc->shm_name.len
-                               ? hmc->shm_name
-                               : (ngx_str_t) ngx_string("stream_healthcheck_zone");
-
-            {
-                ngx_healthcheck_http_main_t *hmc_http =
-                    ngx_http_conf_get_module_main_conf(cf,
-                                                      ngx_http_healthcheck_module);
-                if (hmc_http) {
-                    ngx_str_t  hzname = hmc_http->shm_name.len
-                                        ? hmc_http->shm_name
-                                        : (ngx_str_t) ngx_string("http_healthcheck_zone");
-                    if (ngx_healthcheck_strcasecmp_str(&zname, &hzname) == 0) {
-                        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                                      "health_check_shm zone name \"%V\" conflicts "
-                                      "with http healthcheck zone",
-                                      &zname);
-                        return NGX_ERROR;
-                    }
-                }
-            }
-
+            ngx_str_t  zname = ngx_string("stream_healthcheck_zone");
             size_t     zsize = (hmc->shm_size ? hmc->shm_size : (size_t) 1024 * 1024)
                                + ngx_stream_generation * ngx_pagesize;
 
@@ -1546,14 +1502,12 @@ _hc_stream_directive_health_check_shm(ngx_conf_t *cf, ngx_command_t *cmd, void *
             key = params[iarg];
         }
 
-        if (!ngx_strcmp_ntchar(&key, "name")) {
-            if (!val.len || ngx_strdup_ntchar(cf->pool, &mc->shm_name, (char *)val.data) == NGX_ERROR) {
-                return "incorrect value for \"name\" argument";
-            }
-        } else if (!ngx_strcmp_ntchar(&key, "size")) {
+        if (!ngx_strcmp_ntchar(&key, "size")) {
             if (!val.len || (mc->shm_size = (size_t)ngx_parse_size(&val)) == (size_t)NGX_ERROR) {
                 return "incorrect value for \"size\" argument";
             }
+        } else {
+            return "invalid parameter for \"health_check_shm\"";
         }
     }
 

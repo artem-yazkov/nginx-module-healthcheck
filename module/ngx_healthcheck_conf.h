@@ -100,7 +100,6 @@ typedef struct ngx_healthcheck_http_main_s {
     ngx_rbtree_node_t upstreams_hcs_se;
     ngx_regex_t      *regex_h1_status;
     ngx_regex_t      *regex_h1_header;
-    ngx_str_t         shm_name;
     size_t            shm_size;
     ngx_shm_zone_t   *shm;
     ngx_hc_run_t      shm_run;
@@ -151,7 +150,6 @@ typedef struct ngx_healthcheck_stream_main_s {
     ngx_array_t       matches;
     ngx_rbtree_t      upstreams_hcs;
     ngx_rbtree_node_t upstreams_hcs_se;
-    ngx_str_t         shm_name;
     size_t            shm_size;
     ngx_shm_zone_t   *shm;
     ngx_hc_run_t      shm_run;
