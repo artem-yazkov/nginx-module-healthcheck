@@ -225,6 +225,40 @@ _req_on_write(ngx_event_t  *wev)
         return;
     }
 
+    if (c->error || wev->error) {
+        _req_finalize(ctx, NGX_ERROR);
+        return;
+    }
+
+    /*
+     * Detect failed non-blocking connect via SO_ERROR.
+     * Required for the pure-TCP success-after-connect path (no send()),
+     * and as a portable fallback when the event module has not yet
+     * marked c->error / wev->error.  Only check while nothing has been
+     * written yet — after the first successful send the socket is known
+     * to be connected.
+     */
+    if (ctx->send_data == NULL
+        || ctx->send_data->pos == ctx->send_data->start)
+    {
+        int        err;
+        socklen_t  len = sizeof(int);
+
+        err = 0;
+        if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, (void *) &err, &len)
+            == -1)
+        {
+            err = ngx_socket_errno;
+        }
+        if (err) {
+            ngx_log_debug(NGX_LOG_DEBUG_HTTP, wev->log, err,
+                          "_req_on_write:: connect failed to %V",
+                          &ctx->conn_name);
+            _req_finalize(ctx, NGX_ERROR);
+            return;
+        }
+    }
+
     if (ctx->ssl) {
         if (!c->ssl) {
             if (_req_ssl_init(ctx) != NGX_OK) {
@@ -284,6 +318,11 @@ _req_on_write(ngx_event_t  *wev)
 
             if (ngx_handle_write_event(wev, 0) != NGX_OK) {
                 _req_finalize(ctx, NGX_ERROR);
+                return;
+            }
+
+            if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
+                _req_finalize(ctx, NGX_ERROR);
             }
             return;
         }
@@ -322,6 +361,11 @@ _req_on_read(ngx_event_t  *rev)
         } else {
             _req_finalize(ctx, NGX_OK);
         }
+        return;
+    }
+
+    if (c->error || rev->error) {
+        _req_finalize(ctx, NGX_ERROR);
         return;
     }
 
