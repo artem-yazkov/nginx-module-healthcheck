@@ -1,8 +1,7 @@
 diff --git a/src/http/modules/ngx_http_upstream_hash_module.c b/src/http/modules/ngx_http_upstream_hash_module.c
-index 1835aee80..cfd5fb8a7 100644
---- a/src/http/modules/ngx_http_upstream_hash_module.c
-+++ b/src/http/modules/ngx_http_upstream_hash_module.c
-@@ -261,6 +261,11 @@ ngx_http_upstream_get_hash_peer(ngx_peer_connection_t *pc, void *data)
+--- a/src/http/modules/ngx_http_upstream_hash_module.c	2026-07-15 16:03:14.000000000 +0000
++++ b/src/http/modules/ngx_http_upstream_hash_module.c	2026-08-24 05:29:32.324255205 +0000
+@@ -261,6 +261,11 @@
              goto next;
          }
  
@@ -14,7 +13,7 @@ index 1835aee80..cfd5fb8a7 100644
          if (peer->max_fails
              && peer->fails >= peer->max_fails
              && now - peer->checked <= peer->fail_timeout)
-@@ -644,6 +649,10 @@ ngx_http_upstream_get_chash_peer(ngx_peer_connection_t *pc, void *data)
+@@ -644,6 +649,10 @@
                  continue;
              }
  
@@ -26,10 +25,9 @@ index 1835aee80..cfd5fb8a7 100644
                  && peer->fails >= peer->max_fails
                  && now - peer->checked <= peer->fail_timeout)
 diff --git a/src/http/modules/ngx_http_upstream_ip_hash_module.c b/src/http/modules/ngx_http_upstream_ip_hash_module.c
-index 8594698ed..8dc090222 100644
---- a/src/http/modules/ngx_http_upstream_ip_hash_module.c
-+++ b/src/http/modules/ngx_http_upstream_ip_hash_module.c
-@@ -227,6 +227,11 @@ ngx_http_upstream_get_ip_hash_peer(ngx_peer_connection_t *pc, void *data)
+--- a/src/http/modules/ngx_http_upstream_ip_hash_module.c	2026-07-15 16:03:14.000000000 +0000
++++ b/src/http/modules/ngx_http_upstream_ip_hash_module.c	2026-08-24 05:29:32.324255205 +0000
+@@ -227,6 +227,11 @@
              goto next;
          }
  
@@ -42,10 +40,9 @@ index 8594698ed..8dc090222 100644
              && peer->fails >= peer->max_fails
              && now - peer->checked <= peer->fail_timeout)
 diff --git a/src/http/modules/ngx_http_upstream_least_conn_module.c b/src/http/modules/ngx_http_upstream_least_conn_module.c
-index 066f457d1..772aa8a4a 100644
---- a/src/http/modules/ngx_http_upstream_least_conn_module.c
-+++ b/src/http/modules/ngx_http_upstream_least_conn_module.c
-@@ -161,6 +161,10 @@ ngx_http_upstream_get_least_conn_peer(ngx_peer_connection_t *pc, void *data)
+--- a/src/http/modules/ngx_http_upstream_least_conn_module.c	2026-07-15 16:03:14.000000000 +0000
++++ b/src/http/modules/ngx_http_upstream_least_conn_module.c	2026-08-24 05:29:32.324255205 +0000
+@@ -161,6 +161,10 @@
              continue;
          }
  
@@ -56,7 +53,7 @@ index 066f457d1..772aa8a4a 100644
          if (peer->max_fails
              && peer->fails >= peer->max_fails
              && now - peer->checked <= peer->fail_timeout)
-@@ -216,6 +220,10 @@ ngx_http_upstream_get_least_conn_peer(ngx_peer_connection_t *pc, void *data)
+@@ -216,6 +220,10 @@
                  continue;
              }
  
@@ -67,11 +64,35 @@ index 066f457d1..772aa8a4a 100644
              if (peer->conns * best->weight != best->conns * peer->weight) {
                  continue;
              }
+diff --git a/src/http/modules/ngx_http_upstream_least_time_module.c b/src/http/modules/ngx_http_upstream_least_time_module.c
+--- a/src/http/modules/ngx_http_upstream_least_time_module.c	2026-07-15 16:03:14.000000000 +0000
++++ b/src/http/modules/ngx_http_upstream_least_time_module.c	2026-08-24 05:29:32.376255207 +0000
+@@ -227,6 +227,10 @@
+             continue;
+         }
+ 
++        if (ngx_http_healthcheck_is_peer_down(rrp->peers, peer)) {
++            continue;
++        }
++
+         if (peer->max_fails
+             && peer->fails >= peer->max_fails
+             && now - peer->checked <= peer->fail_timeout)
+@@ -292,6 +296,10 @@
+                 continue;
+             }
+ 
++            if (ngx_http_healthcheck_is_peer_down(rrp->peers, peer)) {
++                continue;
++            }
++
+             eta = ngx_http_upstream_least_time_eta(ltp, peer);
+ 
+             if (eta * best->weight != best_eta * peer->weight) {
 diff --git a/src/http/modules/ngx_http_upstream_random_module.c b/src/http/modules/ngx_http_upstream_random_module.c
-index 72885cde8..d449a2893 100644
---- a/src/http/modules/ngx_http_upstream_random_module.c
-+++ b/src/http/modules/ngx_http_upstream_random_module.c
-@@ -280,6 +280,11 @@ ngx_http_upstream_get_random_peer(ngx_peer_connection_t *pc, void *data)
+--- a/src/http/modules/ngx_http_upstream_random_module.c	2026-07-15 16:03:14.000000000 +0000
++++ b/src/http/modules/ngx_http_upstream_random_module.c	2026-08-24 05:29:32.324255205 +0000
+@@ -280,6 +280,11 @@
              goto next;
          }
  
@@ -83,7 +104,7 @@ index 72885cde8..d449a2893 100644
          if (peer->max_fails
              && peer->fails >= peer->max_fails
              && now - peer->checked <= peer->fail_timeout)
-@@ -408,6 +413,10 @@ ngx_http_upstream_get_random2_peer(ngx_peer_connection_t *pc, void *data)
+@@ -408,6 +413,10 @@
              goto next;
          }
  
@@ -95,9 +116,8 @@ index 72885cde8..d449a2893 100644
              && peer->fails >= peer->max_fails
              && now - peer->checked <= peer->fail_timeout)
 diff --git a/src/http/ngx_http_upstream_round_robin.c b/src/http/ngx_http_upstream_round_robin.c
-index 7b8c07414..7222931c9 100644
---- a/src/http/ngx_http_upstream_round_robin.c
-+++ b/src/http/ngx_http_upstream_round_robin.c
+--- a/src/http/ngx_http_upstream_round_robin.c	2026-07-15 16:03:14.000000000 +0000
++++ b/src/http/ngx_http_upstream_round_robin.c	2026-08-24 05:29:32.324255205 +0000
 @@ -11,6 +11,26 @@
  #include <ngx_md5.h>
  
@@ -125,7 +145,7 @@ index 7b8c07414..7222931c9 100644
  #define ngx_http_upstream_tries(p) ((p)->tries                                \
                                      + ((p)->next ? (p)->next->tries : 0))
  
-@@ -196,6 +216,10 @@ ngx_http_upstream_init_round_robin(ngx_conf_t *cf,
+@@ -196,6 +216,10 @@
                  peer[n].down = server[i].down;
                  peer[n].server = server[i].name;
  
@@ -136,7 +156,7 @@ index 7b8c07414..7222931c9 100644
  #if (NGX_HTTP_UPSTREAM_SID)
                  if (ngx_http_upstream_create_sid(cf, &peer[n], &server[i].sid)
                      != NGX_OK)
-@@ -225,6 +249,10 @@ ngx_http_upstream_init_round_robin(ngx_conf_t *cf,
+@@ -225,6 +249,10 @@
                  peer[n].down = server[i].down;
                  peer[n].server = server[i].name;
  
@@ -147,7 +167,7 @@ index 7b8c07414..7222931c9 100644
  #if (NGX_HTTP_UPSTREAM_SID)
                  if (ngx_http_upstream_create_sid(cf, &peer[n], &server[i].sid)
                      != NGX_OK)
-@@ -338,6 +366,10 @@ ngx_http_upstream_init_round_robin(ngx_conf_t *cf,
+@@ -338,6 +366,10 @@
                  peer[n].down = server[i].down;
                  peer[n].server = server[i].name;
  
@@ -158,7 +178,7 @@ index 7b8c07414..7222931c9 100644
  #if (NGX_HTTP_UPSTREAM_SID)
                  if (ngx_http_upstream_create_sid(cf, &peer[n], &server[i].sid)
                      != NGX_OK)
-@@ -367,6 +399,10 @@ ngx_http_upstream_init_round_robin(ngx_conf_t *cf,
+@@ -367,6 +399,10 @@
                  peer[n].down = server[i].down;
                  peer[n].server = server[i].name;
  
@@ -169,7 +189,7 @@ index 7b8c07414..7222931c9 100644
  #if (NGX_HTTP_UPSTREAM_SID)
                  if (ngx_http_upstream_create_sid(cf, &peer[n], &server[i].sid)
                      != NGX_OK)
-@@ -733,6 +769,10 @@ ngx_http_upstream_get_round_robin_peer(ngx_peer_connection_t *pc, void *data)
+@@ -733,6 +769,10 @@
              if (peer->max_conns && peer->conns >= peer->max_conns) {
                  goto failed;
              }
@@ -180,7 +200,7 @@ index 7b8c07414..7222931c9 100644
  #if (NGX_HTTP_UPSTREAM_SID)
          }
  #endif
-@@ -870,6 +910,10 @@ ngx_http_upstream_get_peer(ngx_http_upstream_rr_peer_data_t *rrp,
+@@ -870,6 +910,10 @@
              continue;
          }
  
@@ -192,10 +212,9 @@ index 7b8c07414..7222931c9 100644
              && peer->fails >= peer->max_fails
              && now - peer->checked <= peer->fail_timeout)
 diff --git a/src/http/ngx_http_upstream_round_robin.h b/src/http/ngx_http_upstream_round_robin.h
-index ec39cb6e6..528916968 100644
---- a/src/http/ngx_http_upstream_round_robin.h
-+++ b/src/http/ngx_http_upstream_round_robin.h
-@@ -289,4 +289,14 @@ ngx_http_upstream_rr_peer_t *ngx_http_upstream_get_rr_peer_by_sid(
+--- a/src/http/ngx_http_upstream_round_robin.h	2026-07-15 16:03:14.000000000 +0000
++++ b/src/http/ngx_http_upstream_round_robin.h	2026-08-24 05:29:32.324255205 +0000
+@@ -289,4 +289,14 @@
  #endif
  
  
@@ -211,10 +230,9 @@ index ec39cb6e6..528916968 100644
 +
  #endif /* _NGX_HTTP_UPSTREAM_ROUND_ROBIN_H_INCLUDED_ */
 diff --git a/src/stream/ngx_stream_upstream_hash_module.c b/src/stream/ngx_stream_upstream_hash_module.c
-index 20fca6c0d..8a7f9be17 100644
---- a/src/stream/ngx_stream_upstream_hash_module.c
-+++ b/src/stream/ngx_stream_upstream_hash_module.c
-@@ -249,6 +249,11 @@ ngx_stream_upstream_get_hash_peer(ngx_peer_connection_t *pc, void *data)
+--- a/src/stream/ngx_stream_upstream_hash_module.c	2026-07-15 16:03:14.000000000 +0000
++++ b/src/stream/ngx_stream_upstream_hash_module.c	2026-08-24 05:29:32.324255205 +0000
+@@ -249,6 +249,11 @@
              goto next;
          }
  
@@ -226,7 +244,7 @@ index 20fca6c0d..8a7f9be17 100644
          if (peer->max_fails
              && peer->fails >= peer->max_fails
              && now - peer->checked <= peer->fail_timeout)
-@@ -618,6 +623,10 @@ ngx_stream_upstream_get_chash_peer(ngx_peer_connection_t *pc, void *data)
+@@ -618,6 +623,10 @@
                  continue;
              }
  
@@ -238,10 +256,9 @@ index 20fca6c0d..8a7f9be17 100644
                  && peer->fails >= peer->max_fails
                  && now - peer->checked <= peer->fail_timeout)
 diff --git a/src/stream/ngx_stream_upstream_least_conn_module.c b/src/stream/ngx_stream_upstream_least_conn_module.c
-index 6e8360440..b9075064f 100644
---- a/src/stream/ngx_stream_upstream_least_conn_module.c
-+++ b/src/stream/ngx_stream_upstream_least_conn_module.c
-@@ -149,6 +149,10 @@ ngx_stream_upstream_get_least_conn_peer(ngx_peer_connection_t *pc, void *data)
+--- a/src/stream/ngx_stream_upstream_least_conn_module.c	2026-07-15 16:03:14.000000000 +0000
++++ b/src/stream/ngx_stream_upstream_least_conn_module.c	2026-08-24 05:29:32.324255205 +0000
+@@ -149,6 +149,10 @@
              continue;
          }
  
@@ -252,7 +269,7 @@ index 6e8360440..b9075064f 100644
          if (peer->max_fails
              && peer->fails >= peer->max_fails
              && now - peer->checked <= peer->fail_timeout)
-@@ -204,6 +208,10 @@ ngx_stream_upstream_get_least_conn_peer(ngx_peer_connection_t *pc, void *data)
+@@ -204,6 +208,10 @@
                  continue;
              }
  
@@ -263,10 +280,60 @@ index 6e8360440..b9075064f 100644
              if (peer->conns * best->weight != best->conns * peer->weight) {
                  continue;
              }
+diff --git a/src/stream/ngx_stream_upstream_least_time_module.c b/src/stream/ngx_stream_upstream_least_time_module.c
+--- a/src/stream/ngx_stream_upstream_least_time_module.c	2026-07-15 16:03:14.000000000 +0000
++++ b/src/stream/ngx_stream_upstream_least_time_module.c	2026-08-24 05:29:32.376255207 +0000
+@@ -221,6 +221,10 @@
+             continue;
+         }
+ 
++        if (ngx_stream_healthcheck_is_peer_down(rrp->peers, peer)) {
++            continue;
++        }
++
+         if (peer->max_fails
+             && peer->fails >= peer->max_fails
+             && now - peer->checked <= peer->fail_timeout)
+@@ -286,6 +290,10 @@
+                 continue;
+             }
+ 
++            if (ngx_stream_healthcheck_is_peer_down(rrp->peers, peer)) {
++                continue;
++            }
++
+             eta = ngx_stream_upstream_least_time_eta(ltp, peer);
+ 
+             if (eta * best->weight != best_eta * peer->weight) {
+diff --git a/src/stream/ngx_stream_upstream_random_module.c b/src/stream/ngx_stream_upstream_random_module.c
+--- a/src/stream/ngx_stream_upstream_random_module.c	2026-07-15 16:03:14.000000000 +0000
++++ b/src/stream/ngx_stream_upstream_random_module.c	2026-08-24 05:29:32.376255207 +0000
+@@ -269,6 +269,11 @@
+             goto next;
+         }
+ 
++        if (ngx_stream_healthcheck_is_peer_down(peers, peer)) {
++            ngx_stream_upstream_rr_peer_unlock(peers, peer);
++            goto next;
++        }
++
+         if (peer->max_fails
+             && peer->fails >= peer->max_fails
+             && now - peer->checked <= peer->fail_timeout)
+@@ -378,6 +383,10 @@
+             goto next;
+         }
+ 
++        if (ngx_stream_healthcheck_is_peer_down(rrp->peers, peer)) {
++            goto next;
++        }
++
+         if (peer->max_fails
+             && peer->fails >= peer->max_fails
+             && now - peer->checked <= peer->fail_timeout)
 diff --git a/src/stream/ngx_stream_upstream_round_robin.c b/src/stream/ngx_stream_upstream_round_robin.c
-index c323321b3..cb6cd78d3 100644
---- a/src/stream/ngx_stream_upstream_round_robin.c
-+++ b/src/stream/ngx_stream_upstream_round_robin.c
+--- a/src/stream/ngx_stream_upstream_round_robin.c	2026-07-15 16:03:14.000000000 +0000
++++ b/src/stream/ngx_stream_upstream_round_robin.c	2026-08-24 05:29:32.324255205 +0000
 @@ -10,6 +10,26 @@
  #include <ngx_stream.h>
  
@@ -294,7 +361,7 @@ index c323321b3..cb6cd78d3 100644
  #define ngx_stream_upstream_tries(p) ((p)->tries                              \
                                        + ((p)->next ? (p)->next->tries : 0))
  
-@@ -196,6 +216,10 @@ ngx_stream_upstream_init_round_robin(ngx_conf_t *cf,
+@@ -196,6 +216,10 @@
                  peer[n].fail_timeout = server[i].fail_timeout;
                  peer[n].down = server[i].down;
                  peer[n].server = server[i].name;
@@ -305,7 +372,7 @@ index c323321b3..cb6cd78d3 100644
                  *rpeerp = &peer[n];
                  rpeerp = &peer[n].next;
                  n++;
-@@ -217,6 +241,10 @@ ngx_stream_upstream_init_round_robin(ngx_conf_t *cf,
+@@ -217,6 +241,10 @@
                  peer[n].down = server[i].down;
                  peer[n].server = server[i].name;
  
@@ -316,7 +383,7 @@ index c323321b3..cb6cd78d3 100644
                  *peerp = &peer[n];
                  peerp = &peer[n].next;
                  n++;
-@@ -321,6 +349,10 @@ ngx_stream_upstream_init_round_robin(ngx_conf_t *cf,
+@@ -321,6 +349,10 @@
                  peer[n].fail_timeout = server[i].fail_timeout;
                  peer[n].down = server[i].down;
                  peer[n].server = server[i].name;
@@ -327,7 +394,7 @@ index c323321b3..cb6cd78d3 100644
                  *rpeerp = &peer[n];
                  rpeerp = &peer[n].next;
                  n++;
-@@ -342,6 +374,10 @@ ngx_stream_upstream_init_round_robin(ngx_conf_t *cf,
+@@ -342,6 +374,10 @@
                  peer[n].down = server[i].down;
                  peer[n].server = server[i].name;
  
@@ -338,7 +405,7 @@ index c323321b3..cb6cd78d3 100644
                  *peerp = &peer[n];
                  peerp = &peer[n].next;
                  n++;
-@@ -643,6 +679,10 @@ ngx_stream_upstream_get_round_robin_peer(ngx_peer_connection_t *pc, void *data)
+@@ -643,6 +679,10 @@
              goto failed;
          }
  
@@ -349,7 +416,7 @@ index c323321b3..cb6cd78d3 100644
          rrp->current = peer;
          ngx_stream_upstream_rr_peer_ref(peers, peer);
  
-@@ -742,6 +782,10 @@ ngx_stream_upstream_get_peer(ngx_stream_upstream_rr_peer_data_t *rrp)
+@@ -742,6 +782,10 @@
              continue;
          }
  
@@ -361,10 +428,9 @@ index c323321b3..cb6cd78d3 100644
              && peer->fails >= peer->max_fails
              && now - peer->checked <= peer->fail_timeout)
 diff --git a/src/stream/ngx_stream_upstream_round_robin.h b/src/stream/ngx_stream_upstream_round_robin.h
-index af5c65f08..cecadc4d5 100644
---- a/src/stream/ngx_stream_upstream_round_robin.h
-+++ b/src/stream/ngx_stream_upstream_round_robin.h
-@@ -249,4 +249,14 @@ void ngx_stream_upstream_notify_round_robin_peer_locked(
+--- a/src/stream/ngx_stream_upstream_round_robin.h	2026-07-15 16:03:14.000000000 +0000
++++ b/src/stream/ngx_stream_upstream_round_robin.h	2026-08-24 05:29:32.324255205 +0000
+@@ -249,4 +249,14 @@
      ngx_peer_connection_t *pc, void *data, ngx_uint_t type);
  
  
