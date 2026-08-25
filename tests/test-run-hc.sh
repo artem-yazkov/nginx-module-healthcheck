@@ -760,19 +760,25 @@ http_expect_down "H07 header = mismatch" "/h07"
 http_expect_up "H08 header != bad-value" "/h08" "H08-HEADER-NE-OK"
 
 # H09: header ~ good -> UP
-http_expect_up "H09 header ~ good" "/h09" "H09-HEADER-RE-OK"
+http_expect_up "H09 header ~ good" "/h09" "H09-HEADER-LK-OK"
 
 # H10: header ~ good fails -> DOWN
 http_expect_down "H10 header ~ good fails" "/h10"
 
 # H11: header !~ error|fail -> UP
-http_expect_up "H11 header !~ error|fail" "/h11" "H11-HEADER-NRE-OK"
+http_expect_up "H11 header !~ error|fail" "/h11" "H11-HEADER-NL-OK"
 
 # H12: header present -> UP
 http_expect_up "H12 header present" "/h12" "H12-HEADER-PRESENT-OK"
 
 # H31: required header present but missing in response -> DOWN
 http_expect_down "H31 header present missing" "/h31"
+
+# H32-H35: = / != / ~ / !~ with header absent -> DOWN (Plus-compatible)
+http_expect_down "H32 header = missing" "/h32"
+http_expect_down "H33 header != missing" "/h33"
+http_expect_down "H34 header ~ missing" "/h34"
+http_expect_down "H35 header !~ missing" "/h35"
 
 # H13: header absent -> UP
 http_expect_up "H13 header absent" "/h13" "H13-HEADER-ABSENT-OK"
@@ -793,7 +799,7 @@ http_expect_up "H17 body ~ HEALTHY-MARKER" "/h17" "HEALTHY-MARKER"
 http_expect_down "H18 body ~ fails" "/h18"
 
 # H19: body !~ ERROR|FAIL -> UP
-http_expect_up "H19 body !~ ERROR|FAIL" "/h19" "H19-BODY-NRE-OK"
+http_expect_up "H19 body !~ ERROR|FAIL" "/h19" "H19-BODY-NL-OK"
 
 # H20: status + header -> UP
 http_expect_up "H20 status+header" "/h20" "H20-STATUS-HEADER-OK"
@@ -866,7 +872,7 @@ stream_tcp_expect_down "S04 TCP regex fail" 19004 "S04-TCP-REGEX-FAIL"
 stream_tcp_expect_up "S05 TCP !=" 19005 "S05-TCP-NE"
 
 # S06: TCP !~ -> UP
-stream_tcp_expect_up "S06 TCP !~" 19006 "S06-TCP-NRE"
+stream_tcp_expect_up "S06 TCP !~" 19006 "S06-TCP-NL"
 
 # S07: TLS regex -> UP
 stream_tcp_expect_up "S07 TLS regex" 19007 "S07-TLS-OK"

@@ -22,12 +22,12 @@
 #define NGX_HEALTHCHECK_PROTO_GRPCS     7
 
 
-#define NGX_HEALTHCHECK_CMP_PE          0   /* present     */
-#define NGX_HEALTHCHECK_CMP_NP          1   /* not present */
-#define NGX_HEALTHCHECK_CMP_EQ          2   /* equal       */
-#define NGX_HEALTHCHECK_CMP_NE          3   /* not equal   */
-#define NGX_HEALTHCHECK_CMP_LK          4   /* like        */
-#define NGX_HEALTHCHECK_CMP_NL          5   /* not like    */
+#define NGX_HEALTHCHECK_CMP_PE          0   /* present (must exist)          */
+#define NGX_HEALTHCHECK_CMP_NP          1   /* not present (must be absent)  */
+#define NGX_HEALTHCHECK_CMP_EQ          2   /* equal (header must exist)     */
+#define NGX_HEALTHCHECK_CMP_NE          3   /* not equal (header must exist) */
+#define NGX_HEALTHCHECK_CMP_LK          4   /* like (header must exist)      */
+#define NGX_HEALTHCHECK_CMP_NL          5   /* not like (header must exist)  */
 
 
 

@@ -868,7 +868,7 @@ _reqmng_http_on_complete_check_code(reqmng_ctx_t *ctx, ngx_str_t *version, ngx_s
     return ctx->result;
 }
 
-/* pe_seen marks PE rules that matched a present header (caller verifies). */
+/* pe_seen marks presence-requiring rules that matched a header line. */
 static ngx_int_t
 _reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name,
                                       ngx_str_t *value, ngx_uint_t *pe_seen)
@@ -901,11 +901,12 @@ _reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name,
             continue;
         }
 
+        /* PE/=/!=/~/!~ require the header; only NP succeeds if absent */
+        if (*cmp != NGX_HEALTHCHECK_CMP_NP && pe_seen) {
+            pe_seen[in] = 1;
+        }
+
         if (*cmp == NGX_HEALTHCHECK_CMP_PE) {
-            /* present: mark seen, success */
-            if (pe_seen) {
-                pe_seen[in] = 1;
-            }
             ctx->result = NGX_OK;
 
         } else if (*cmp == NGX_HEALTHCHECK_CMP_NP) {
@@ -947,7 +948,7 @@ _reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name,
 }
 
 
-/* Fail if any PE (present) rule was never observed. */
+/* Fail if any presence-requiring header rule (PE/=/!=/~/!~) was never observed. */
 static ngx_int_t
 _reqmng_http_on_complete_check_headers_present(reqmng_ctx_t *ctx,
                                                ngx_uint_t *pe_seen)
@@ -962,7 +963,7 @@ _reqmng_http_on_complete_check_headers_present(reqmng_ctx_t *ctx,
     for (ngx_uint_t in = 0; in < cmps->nelts; in++) {
         ngx_uint_t *cmp = (ngx_uint_t *)cmps->elts + in;
 
-        if (*cmp == NGX_HEALTHCHECK_CMP_PE && pe_seen[in] == 0) {
+        if (*cmp != NGX_HEALTHCHECK_CMP_NP && pe_seen[in] == 0) {
             ngx_str_t *rname = (ngx_str_t *)names->elts + in;
             ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
                           "_reqmng_http_on_complete_check_headers_present:: "
@@ -1049,7 +1050,7 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
     ngx_uint_t  nheaders = 0;
 
     if (ctx->result == NGX_OK) {
-        /* pe_seen tracks which PE header rules were observed */
+        /* pe_seen tracks presence-requiring header rules that were observed */
         if (ctx->hc_http && ctx->hc_http->match
             && ctx->hc_http->match->head_cmp.nelts > 0)
         {
