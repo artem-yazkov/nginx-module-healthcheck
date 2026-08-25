@@ -161,6 +161,9 @@ typedef struct ngx_healthcheck_stream_main_s {
 } ngx_healthcheck_stream_main_t;
 
 ngx_int_t
+ngx_healthcheck_strcmp_str(ngx_str_t *left, ngx_str_t *right);
+
+ngx_int_t
 ngx_healthcheck_strcasecmp_str(ngx_str_t *left, ngx_str_t *right);
 
 void *

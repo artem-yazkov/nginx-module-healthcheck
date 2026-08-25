@@ -32,7 +32,7 @@ ngx_strcmp_ntchar(ngx_str_t *left, char *right)
 }
 
 ngx_int_t
-ngx_strcmp_str(ngx_str_t *left, ngx_str_t *right)
+ngx_healthcheck_strcmp_str(ngx_str_t *left, ngx_str_t *right)
 {
     if (left->len < right->len) {
         return -1;
@@ -1721,7 +1721,7 @@ _hc_stream_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     for (ngx_uint_t imatch = 0; imatch < mcf->matches.nelts; imatch ++) {
         ngx_healthcheck_stream_match_t *match = &(((ngx_healthcheck_stream_match_t *)mcf->matches.elts)[imatch]);
-        if (!ngx_strcmp_str(name, &match->name)) {
+        if (!ngx_healthcheck_strcmp_str(name, &match->name)) {
             return "duplicate \"match_name\" block";
         }
     }

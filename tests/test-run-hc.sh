@@ -780,6 +780,13 @@ http_expect_down "H33 header != missing" "/h33"
 http_expect_down "H34 header ~ missing" "/h34"
 http_expect_down "H35 header !~ missing" "/h35"
 
+# H36-H40: = / != are case-sensitive (strcmp)
+http_expect_down "H36 header = case" "/h36"
+http_expect_up   "H37 header != case" "/h37" "H37-HEADER-NE-CASE"
+http_expect_down "H38 header name case" "/h38"
+http_expect_down "H39 body = case" "/h39"
+http_expect_up   "H40 body != case" "/h40" "h40-body-ne-case"
+
 # H13: header absent -> UP
 http_expect_up "H13 header absent" "/h13" "H13-HEADER-ABSENT-OK"
 
@@ -921,6 +928,10 @@ stream_tcp_expect_up "S21 TLS combined" 19021 "S21-TLS-COMBINED"
 
 # S22: TCP basic regex -> UP
 stream_tcp_expect_up "S22 TCP basic" 19022 "S22-TCP-BASIC"
+
+# S23-S24: stream expect = / != are case-sensitive (strcmp)
+stream_tcp_expect_down "S23 TCP expect = case" 19023 "s23-tcp-eq-case"
+stream_tcp_expect_up   "S24 TCP expect != case" 19024 "s24-tcp-ne-case"
 
 check_nginx_alive "STREAM scenarios"
 

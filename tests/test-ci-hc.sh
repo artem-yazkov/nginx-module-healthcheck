@@ -425,6 +425,18 @@ apply_run_env() {
         export "$line"
     done < <(run_env_for "$1")
     [[ "$1" = tsan ]] && relax_tsan_aslr
+    if [[ "$1" = tsan && -x "$BIN_DIR/nginx" ]]; then
+        local pf
+        pf=$(mktemp)
+        if ! "$BIN_DIR/nginx" -v >"$pf" 2>&1; then
+            if grep -q "unexpected memory mapping" "$pf"; then
+                cat "$pf" >&2
+                rm -f "$pf"
+                die "TSan cannot start here (ASLR). mmap_rnd_bits=$(cat /proc/sys/vm/mmap_rnd_bits 2>/dev/null || echo n/a) randomize_va_space=$(cat /proc/sys/kernel/randomize_va_space 2>/dev/null || echo n/a). Need a privileged host/container: sysctl vm.mmap_rnd_bits=28 and/or kernel.randomize_va_space=0 (setarch -R is denied in this box)."
+            fi
+        fi
+        rm -f "$pf"
+    fi
 }
 
 do_build() {
