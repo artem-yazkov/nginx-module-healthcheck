@@ -57,32 +57,43 @@ ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
             }
         }
 
+        ref.name     = &usc->host;
+        ref.upstream = usc;
+
+        /* Primary and backup are separate rr_peers_t with separate rwlocks. */
 #if (NGX_HTTP_UPSTREAM_ZONE)
         if (usc->shm_zone) {
             ngx_http_upstream_rr_peers_rlock(peers);
         }
 #endif
-        ref.name     = &usc->host;
-        ref.upstream = usc;
-
         for (peer = peers->peer; peer; peer = peer->next) {
             ref.sockaddr = peer->sockaddr;
             ref.socklen  = peer->socklen;
             cb(&ref, cb_data);
-        }
-
-        if (peers->next) {
-            for (peer = peers->next->peer; peer; peer = peer->next) {
-                ref.sockaddr = peer->sockaddr;
-                ref.socklen  = peer->socklen;
-                cb(&ref, cb_data);
-            }
         }
 #if (NGX_HTTP_UPSTREAM_ZONE)
         if (usc->shm_zone) {
             ngx_http_upstream_rr_peers_unlock(peers);
         }
 #endif
+
+        if (peers->next) {
+#if (NGX_HTTP_UPSTREAM_ZONE)
+            if (usc->shm_zone) {
+                ngx_http_upstream_rr_peers_rlock(peers->next);
+            }
+#endif
+            for (peer = peers->next->peer; peer; peer = peer->next) {
+                ref.sockaddr = peer->sockaddr;
+                ref.socklen  = peer->socklen;
+                cb(&ref, cb_data);
+            }
+#if (NGX_HTTP_UPSTREAM_ZONE)
+            if (usc->shm_zone) {
+                ngx_http_upstream_rr_peers_unlock(peers->next);
+            }
+#endif
+        }
     }
 }
 
@@ -519,32 +530,43 @@ ngx_stream_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
             }
         }
 
+        ref.name     = &usc->host;
+        ref.upstream = usc;
+
+        /* Primary and backup are separate rr_peers_t with separate rwlocks. */
 #if (NGX_STREAM_UPSTREAM_ZONE)
         if (usc->shm_zone) {
             ngx_stream_upstream_rr_peers_rlock(peers);
         }
 #endif
-        ref.name     = &usc->host;
-        ref.upstream = usc;
-
         for (peer = peers->peer; peer; peer = peer->next) {
             ref.sockaddr = peer->sockaddr;
             ref.socklen  = peer->socklen;
             cb(&ref, cb_data);
-        }
-
-        if (peers->next) {
-            for (peer = peers->next->peer; peer; peer = peer->next) {
-                ref.sockaddr = peer->sockaddr;
-                ref.socklen  = peer->socklen;
-                cb(&ref, cb_data);
-            }
         }
 #if (NGX_STREAM_UPSTREAM_ZONE)
         if (usc->shm_zone) {
             ngx_stream_upstream_rr_peers_unlock(peers);
         }
 #endif
+
+        if (peers->next) {
+#if (NGX_STREAM_UPSTREAM_ZONE)
+            if (usc->shm_zone) {
+                ngx_stream_upstream_rr_peers_rlock(peers->next);
+            }
+#endif
+            for (peer = peers->next->peer; peer; peer = peer->next) {
+                ref.sockaddr = peer->sockaddr;
+                ref.socklen  = peer->socklen;
+                cb(&ref, cb_data);
+            }
+#if (NGX_STREAM_UPSTREAM_ZONE)
+            if (usc->shm_zone) {
+                ngx_stream_upstream_rr_peers_unlock(peers->next);
+            }
+#endif
+        }
     }
 }
 
