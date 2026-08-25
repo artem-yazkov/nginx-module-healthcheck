@@ -1475,7 +1475,7 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
     len = ngx_sock_ntop((struct sockaddr *) &ctx->sockaddr, ctx->socklen,
                         buf, sizeof(buf), 0);
     if (len) {
-        ctx->host.data = ngx_pnalloc(pool, len);
+        ctx->host.data = ngx_pcalloc(pool, len + 1); /* pass 0-term string to openssl */
         if (ctx->host.data == NULL) {
             goto failed;
         }
