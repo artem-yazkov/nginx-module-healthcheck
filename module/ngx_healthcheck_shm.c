@@ -1216,9 +1216,9 @@ rearm:
 }
 
 /*
- * Delay until the next probe for this peer.
+ * Delay until the next probe for this peer:
  *   next = interval + U[0, jitter]   when jitter > 0
- *   next = U[interval/2, interval]   otherwise (spread thundering herd)
+ *   next = interval                  when jitter == 0
  */
 static ngx_msec_t
 ngx_hc_peer_next_delay(ngx_hc_peer_t *value)
@@ -1231,7 +1231,7 @@ ngx_hc_peer_next_delay(ngx_hc_peer_t *value)
         return interval + (ngx_msec_t) (ngx_random() % (jitter + 1));
     }
 
-    return (interval / 2) + (ngx_msec_t) (ngx_random() % (interval / 2 + 1));
+    return interval;
 }
 
 
