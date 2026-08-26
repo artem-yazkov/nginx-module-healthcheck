@@ -933,6 +933,10 @@ stream_tcp_expect_up "S22 TCP basic" 19022 "S22-TCP-BASIC"
 stream_tcp_expect_down "S23 TCP expect = case" 19023 "s23-tcp-eq-case"
 stream_tcp_expect_up   "S24 TCP expect != case" 19024 "s24-tcp-ne-case"
 
+# S25-S26: TCP match without send (server speaks first)
+stream_tcp_expect_up   "S25 TCP expect-first" 19025 "S25-TCP-EXPECT-FIRST"
+stream_tcp_expect_down "S26 TCP expect-first miss" 19026 "THIS-IS-NOT-THE-BANNER"
+
 check_nginx_alive "STREAM scenarios"
 
 echo ""

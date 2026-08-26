@@ -46,6 +46,26 @@ class TCPProtocol:
         self.request_ready = False
         self.request_complete = False
         self.http_request = None
+        self.send_on_accept = False
+
+    def queue_banner(self):
+        """Unsolicited response after accept (TCP expect-first health checks)."""
+        port = self.server_port
+        try:
+            bump_request_count(port)
+        except NameError:
+            pass
+        body = TCPProtocol.substitute_placeholders(self.response_body or "", port)
+        self.write_buffer = body.encode("utf-8")
+        self.request_complete = True
+        TCPProtocol.log_request(
+            protocol=self.protocol,
+            client_addr=self.addr[0],
+            client_port=self.addr[1],
+            server_port=port,
+            request_data="",
+            response_data=body,
+        )
 
     @staticmethod
     def substitute_placeholders(text, port):
@@ -799,7 +819,7 @@ def make_protocol_handler(protocol, sock, addr, server_port, response_body,
 # ---------- Server factories ----------
 def create_tcp_listener(host, port, protocol, response_body, response_code,
                         response_headers, ssl_context=None, serving_status=1,
-                        routes=None):
+                        routes=None, send_on_accept=False):
     """Create non-blocking TCP listening socket (for HTTP, HTTPS, TCP, TLS, gRPC)."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -817,6 +837,7 @@ def create_tcp_listener(host, port, protocol, response_body, response_code,
         "serving_status": serving_status,
         "routes": routes or {},
         "request_count": 0,
+        "send_on_accept": bool(send_on_accept),
     }
     return sock, config
 
@@ -976,6 +997,7 @@ def run_server(config):
             keyfile = svc.get("keyfile", "server.key")
             serving_status = svc.get("serving_status", 1)
             routes = svc.get("routes") or {}
+            send_on_accept = bool(svc.get("send_on_accept", False))
 
             for port in ports:
                 if port in used_ports_per_ip[ip]:
@@ -1008,7 +1030,8 @@ def run_server(config):
                     sock, sock_config = create_tcp_listener(
                         ip, port, protocol, response_body,
                         response_code, response_headers, ssl_context,
-                        serving_status=serving_status, routes=routes)
+                        serving_status=serving_status, routes=routes,
+                        send_on_accept=send_on_accept)
                     PORT_CONFIGS[port] = sock_config
                     sel.register(sock, selectors.EVENT_READ, data=sock_config)
                     listeners.append(sock)
@@ -1081,10 +1104,14 @@ def run_server(config):
                         serving_status=data.get("serving_status", 1),
                         routes=data.get("routes") or {},
                     )
+                    state.send_on_accept = bool(data.get("send_on_accept"))
 
                     # Register for handshake events first if TLS is required
                     if state.needs_tls:
                         sel.register(client_sock, selectors.EVENT_READ | selectors.EVENT_WRITE, data=state)
+                    elif state.send_on_accept:
+                        state.queue_banner()
+                        sel.register(client_sock, selectors.EVENT_WRITE, data=state)
                     else:
                         sel.register(client_sock, selectors.EVENT_READ, data=state)
                     continue
@@ -1095,7 +1122,11 @@ def run_server(config):
                 # Handle SSL handshake
                 if hasattr(state, 'handshake_done') and not state.handshake_done:
                     if state.do_handshake():
-                        sel.modify(state.sock, selectors.EVENT_READ, data=state)
+                        if getattr(state, "send_on_accept", False):
+                            state.queue_banner()
+                            sel.modify(state.sock, selectors.EVENT_WRITE, data=state)
+                        else:
+                            sel.modify(state.sock, selectors.EVENT_READ, data=state)
                     else:
                         # Keep both events during handshake
                         sel.modify(state.sock, selectors.EVENT_READ | selectors.EVENT_WRITE, data=state)

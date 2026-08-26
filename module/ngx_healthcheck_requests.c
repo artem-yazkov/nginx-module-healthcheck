@@ -278,15 +278,34 @@ _req_on_write(ngx_event_t  *wev)
 
     size = ctx->send_data->last - ctx->send_data->pos;
 
-    /* pure TCP without match and nothing to send: success after connect */
-    if (size == 0
-        && ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
-        && ctx->hc_stream && ctx->hc_stream->match == NULL)
-    {
+    if (size == 0) {
+        ngx_healthcheck_stream_match_t *m;
+
         if (wev->timer_set) {
             ngx_del_timer(wev);
         }
-        _req_finalize(ctx, NGX_OK);
+
+        m = (ctx->hc_stream) ? ctx->hc_stream->match : NULL;
+
+        /* TCP/TLS connect-only: no match, or match with neither send nor expect */
+        if (ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
+            && (m == NULL || (m->send.len == 0 && m->expect.nelts == 0)))
+        {
+            _req_finalize(ctx, NGX_OK);
+            return;
+        }
+
+        /* match without send, with expect: server speaks first */
+        if (m && m->send.len == 0 && m->expect.nelts > 0) {
+            wev->handler = _req_empty_handler;
+            ngx_add_timer(c->read, ctx->tmout_read);
+            if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
+                _req_finalize(ctx, NGX_ERROR);
+            }
+            return;
+        }
+
+        _req_finalize(ctx, NGX_ERROR);
         return;
     }
 
@@ -513,26 +532,49 @@ _req_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
 
 /* ================ Common Management ================== */
 
+/*
+ * Stream payload (Plus-compatible):
+ *   match.send set            -> that buffer
+ *   match without send        -> 0 (server speaks first / connect-only)
+ *   no match, UDP             -> "nginx health check"
+ *   no match, TCP/TLS         -> 0 (connect-only)
+ */
+static size_t
+_reqmng_stream_payload(reqmng_ctx_t *ctx, ngx_uint_t is_udp,
+                       char **req_data)
+{
+    ngx_healthcheck_stream_match_t *m;
+
+    *req_data = NULL;
+
+    if (ctx->hc_stream == NULL) {
+        return 0;
+    }
+
+    m = ctx->hc_stream->match;
+    if (m && m->send.len) {
+        *req_data = (char *) m->send.data;
+        return m->send.len;
+    }
+    if (m) {
+        return 0;
+    }
+    if (is_udp) {
+        static const char probe[] = "nginx health check";
+        *req_data = (char *) probe;
+        return sizeof(probe) - 1;
+    }
+    return 0;
+}
+
 static size_t
 _reqmng_udp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 {
-    char  *req_data;
-    size_t req_data_len;
+    char   *req_data;
+    size_t  req_data_len;
 
-    if (ctx->hc_stream && ctx->hc_stream->match && ctx->hc_stream->match->send.len) {
-        req_data     = (char *)ctx->hc_stream->match->send.data;
-        req_data_len = ctx->hc_stream->match->send.len;
-    } else if (ctx->hc_stream && ctx->hc_stream->match == NULL) {
-        /* pure UDP: minimal probe datagram; any reply => UP */
-        static const char probe[] = "HC";
-        req_data     = (char *) probe;
-        req_data_len = sizeof(probe) - 1;
-    } else {
-        req_data     = "nginx health check";
-        req_data_len = ngx_strlen(req_data);
-    }
-
-    if (data && (size >= req_data_len)) {
+    req_data_len = _reqmng_stream_payload(ctx, 1, &req_data);
+    if (req_data && data && size >= req_data_len) {
         (void) ngx_cpymem(data, req_data, req_data_len);
     }
     return req_data_len;
@@ -541,21 +583,11 @@ _reqmng_udp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 static size_t
 _reqmng_tcp_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 {
-    char  *req_data;
-    size_t req_data_len;
+    char   *req_data;
+    size_t  req_data_len;
 
-    if (ctx->hc_stream && ctx->hc_stream->match && ctx->hc_stream->match->send.len) {
-        req_data     = (char *)ctx->hc_stream->match->send.data;
-        req_data_len = ctx->hc_stream->match->send.len;
-    } else if (ctx->hc_stream && ctx->hc_stream->match == NULL) {
-        /* pure connect-only: send nothing */
-        return 0;
-    } else {
-        req_data     = "nginx health check";
-        req_data_len = ngx_strlen(req_data);
-    }
-
-    if (data && (size >= req_data_len)) {
+    req_data_len = _reqmng_stream_payload(ctx, 0, &req_data);
+    if (req_data && data && size >= req_data_len) {
         (void) ngx_cpymem(data, req_data, req_data_len);
     }
     return req_data_len;
@@ -1533,14 +1565,24 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
     }
 
     send_size = ctx->req_generator(ctx, NULL, 0);
-    /* send_size == 0 is valid only for pure TCP connect-only (no match) */
-    if (send_size == 0
-        && !(ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
-             && ctx->hc_stream && ctx->hc_stream->match == NULL))
-    {
-        ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
-                      "ngx_healthcheck_reqmng_sent: can't generate request");
-        goto failed;
+    /* send_size == 0 is valid for TCP connect-only and for match without send */
+    if (send_size == 0) {
+        ngx_healthcheck_stream_match_t *m;
+        ngx_uint_t                      empty_ok = 0;
+
+        m = (ctx->hc_stream) ? ctx->hc_stream->match : NULL;
+        if (ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
+            && (m == NULL || m->send.len == 0))
+        {
+            empty_ok = 1;
+        } else if (m && m->send.len == 0) {
+            empty_ok = 1;   /* UDP expect-first */
+        }
+        if (!empty_ok) {
+            ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
+                          "ngx_healthcheck_reqmng_sent: can't generate request");
+            goto failed;
+        }
     }
 
     if (send_size > 0) {
