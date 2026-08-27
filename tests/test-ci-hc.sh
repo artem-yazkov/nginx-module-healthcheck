@@ -58,10 +58,9 @@ Run. --mode needed only if DIR/BUILD_MODE is missing:
   ./test-ci-hc.sh run conformance --build-nginx ../out/tsan
   ./test-ci-hc.sh run stress      --build-nginx ../out/tsan
 
-Sanitizer runs (asan, tsan): raw ASan/UBSan/TSan reports are parsed; only
-reports whose stack mentions ngx_healthcheck / ngx_http_healthcheck /
-ngx_stream_healthcheck are printed and fail the run. Hits in nginx core
-are counted and dropped.
+Sanitizer runs (asan, tsan): ASan also checks leaks and stack-use-after-return.
+After the run, only reports whose stack mentions ngx_healthcheck* are kept
+and fail the job. ODR and nginx-core hits are counted and dropped.
 
 Options:
   --build-nginx DIR directory with built nginx + .so (required)
@@ -156,6 +155,20 @@ resolve_run_mode() {
     echo "$stamped"
 }
 
+# GCC 10+: static analyzer. Clang defines __GNUC__ too — skip it.
+gcc_analyzer_opt() {
+    local cc="${CC:-cc}"
+    if echo | "$cc" -E -dM - 2>/dev/null | grep -q '__clang__'; then
+        echo ""
+        return
+    fi
+    if echo | "$cc" -E -dM - 2>/dev/null | grep -q '__GNUC__'; then
+        echo "-fanalyzer"
+        return
+    fi
+    echo ""
+}
+
 cc_opt_for() {
     case "$1" in
         release) echo "-O2" ;;
@@ -163,6 +176,21 @@ cc_opt_for() {
         asan)    echo "-O1 -g -fno-omit-frame-pointer -DNGX_HEALTHCHECK_STRESS=1 -fsanitize=address,undefined" ;;
         tsan)    echo "-O1 -g -fno-omit-frame-pointer -DNGX_HEALTHCHECK_STRESS=1 -fsanitize=thread" ;;
     esac
+}
+
+# -fanalyzer on ngx_healthcheck *.o only. Putting it in --with-cc-opt
+# analyzes the whole nginx tree and dumps core-file noise.
+inject_module_analyzer() {
+    local mf="$1"
+    local an
+    an="$(gcc_analyzer_opt)"
+    [[ -n "$an" ]] || return 0
+    [[ -f "$mf" ]] || die "no $mf after configure"
+    {
+        printf '\n# -fanalyzer: ngx_healthcheck translation units only (not nginx core)\n'
+        printf '%%ngx_healthcheck_conf.o %%ngx_healthcheck_module.o %%ngx_healthcheck_shm.o %%ngx_healthcheck_requests.o %%ngx_healthcheck_report.o: CFLAGS += %s\n' "$an"
+    } >> "$mf"
+    echo "==> analyzer $an on ngx_healthcheck_*.o" >&2
 }
 
 ld_opt_for() {
@@ -213,20 +241,33 @@ with_aslr_off() {
 }
 
 run_env_for() {
-    # halt_on_error=0: collect reports and filter to our module after the run.
+    # halt_on_error=0 / abort_on_error=0: finish the suite, then keep only
+    # reports whose stacks mention ngx_healthcheck*. nginx-core hits are noise.
+    local log="$BIN_DIR/san"
     case "$1" in
         asan)
-            echo "ASAN_OPTIONS=detect_leaks=0:detect_odr_violation=0:abort_on_error=0:halt_on_error=0:handle_segv=1"
-            echo "UBSAN_OPTIONS=halt_on_error=0:print_stacktrace=1"
+            echo "ASAN_OPTIONS=detect_leaks=1:detect_odr_violation=0:abort_on_error=0:halt_on_error=0:handle_segv=1:detect_stack_use_after_return=1:strict_string_checks=1:log_path=${log}.asan"
+            echo "UBSAN_OPTIONS=halt_on_error=0:print_stacktrace=1:log_path=${log}.ubsan"
             ;;
         tsan)
-            echo "TSAN_OPTIONS=halt_on_error=0:report_thread_leaks=0:die_after_fork=0"
+            echo "TSAN_OPTIONS=halt_on_error=0:report_thread_leaks=0:die_after_fork=0:log_path=${log}.tsan"
             ;;
     esac
 }
 
-# Keep sanitizer reports that mention this module; drop nginx-core noise.
-# Prints kept reports to stderr. Returns 1 if any module report was found.
+# Extra sanitizer files written via log_path= (asan.asan.<pid>, ...).
+sanitizer_log_globs() {
+    shopt -s nullglob
+    local f
+    for f in "$BIN_DIR"/san.asan.* "$BIN_DIR"/san.ubsan.* "$BIN_DIR"/san.tsan.*; do
+        printf '%s\n' "$f"
+    done
+    shopt -u nullglob
+}
+
+# Keep reports that mention this module in any stack frame.
+# Drop ODR (dynamic ngx_modules) and everything else as nginx-core noise.
+# Prints kept reports to stderr. Returns 2 if any module report was found.
 review_sanitizer_logs() {
     local mode="$1"
     shift
@@ -235,7 +276,7 @@ review_sanitizer_logs() {
     local tmp="$BIN_DIR/.sanitizer-input.log"
     : > "$tmp"
     local f
-    for f in "$@"; do
+    for f in "$@" $(sanitizer_log_globs); do
         [[ -f "$f" ]] && cat "$f" >> "$tmp"
     done
     [[ -s "$tmp" ]] || return 0
@@ -244,14 +285,18 @@ review_sanitizer_logs() {
 import re, sys
 path = sys.argv[1]
 text = open(path, errors="replace").read()
+# module symbols + our source filenames (allocation/race stacks)
 mod = re.compile(
-    r"ngx_(?:http_|stream_)?healthcheck",
+    r"ngx_(?:http_|stream_)?healthcheck"
+    r"|ngx_healthcheck_[A-Za-z0-9_]+"
+    r"|ngx_healthcheck_[A-Za-z0-9_]+\.c",
     re.I,
 )
 start = re.compile(
     r"^=+$"
     r"|ERROR:\s*(Address|Leak|UndefinedBehavior)Sanitizer"
     r"|WARNING:\s*ThreadSanitizer"
+    r"|SUMMARY:\s*(Address|Leak|Thread|UndefinedBehavior)Sanitizer"
     r"|runtime error:",
     re.I,
 )
@@ -267,12 +312,9 @@ if cur:
 if not blocks:
     blocks = [text]
 odr = re.compile(r"odr-violation", re.I)
-noise_syms = re.compile(
-    r"\b(ngx_modules|ngx_module_names|ngx_module_order)\b"
-)
 kept, n_odr, n_core = [], 0, 0
 for b in blocks:
-    if odr.search(b) or noise_syms.search(b):
+    if odr.search(b):
         n_odr += 1
         continue
     if mod.search(b):
@@ -283,7 +325,7 @@ ignored = n_odr + n_core
 if ignored:
     print(
         f"==> sanitizer: ignored {ignored} report(s) "
-        f"(odr/nginx-modules={n_odr}, other={n_core})",
+        f"(odr={n_odr}, nginx-core={n_core})",
         file=sys.stderr,
     )
 if kept:
@@ -420,6 +462,8 @@ dump_nginx_crash() {
 
 apply_run_env() {
     local line
+    rm -f "$BIN_DIR"/san.asan.* "$BIN_DIR"/san.ubsan.* "$BIN_DIR"/san.tsan.* \
+          "$BIN_DIR"/.sanitizer-input.log 2>/dev/null || true
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         export "$line"
@@ -497,6 +541,9 @@ do_build() {
                 printf 'LINK := $(filter-out -pie -fPIE -fpie,$(LINK))\n'
                 printf '%s: LINK += -no-pie\n' "$builddir/nginx"
             } >> "$mf"
+        fi
+        if [[ "$mode" != release ]]; then
+            inject_module_analyzer "$builddir/Makefile"
         fi
         with_aslr_off make -j"$JOBS"
     )
