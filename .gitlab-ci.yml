@@ -1,0 +1,184 @@
+# ngx_healthcheck
+#
+# deps: clone platform/lb/dev/nginx @ 1.31.3, apply patches/nginx-core-1.31.3.patch
+# then four parallel mode pipelines:
+#   release : build -> conformance
+#   debug   : build -> conformance + stress
+#   asan    : build -> conformance + stress
+#   tsan    : build -> conformance + stress
+#
+# Private nginx tree: same GitLab, project vendor/nginx-vanilla, ver 1.31.3.
+# Grant this project's CI_JOB_TOKEN access to vendor/nginx-vanilla
+# (Settings CI/CD Job token permissions).
+#
+# TSan needs ASLR relaxed on the runner (see tests/test-ci-hc.sh).
+
+#include:
+#  - project: pub/ci
+#    ref: 0.0.6
+#    file: .deb-publish.gitlab-ci.yml
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages:
+  - deps
+  - build
+  - test
+
+variables:
+  NGINX_PROJECT_PATH: platform/lb/dev/nginx
+  NGINX_SRC:          $CI_PROJECT_DIR/nginx
+  NGINX_MODULE:       $CI_PROJECT_DIR/nginx/modules/ngx_healthcheck
+  NGINX_TAG:          073ab5db06ec5f5079280a60a28f450b8f1ac504 # 1.31.3 vanilla, w/o O3 patches
+  PATCH_TAG:          1.31.3
+  STRESS_SEC:         30
+  DEBIAN_FRONTEND:    noninteractive
+
+default:
+  image: gitlab-registry.ozon.ru/infrastructure/ebuilds/build_image:jammy
+  interruptible: true
+  timeout: 40m
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends
+        build-essential ca-certificates git patch python3
+        curl gdb netcat-openbsd pkg-config file
+        libssl-dev zlib1g-dev libpcre2-dev
+    - chmod +x tests/test-ci-hc.sh tests/test-run-hc.sh
+
+# ---------------------------------------------------------------------------
+deps:nginx:
+  stage: deps
+  timeout: 10m
+  script:
+    - rm -rf "$NGINX_SRC"
+    - mkdir -p "$NGINX_SRC"
+    - git -C "$NGINX_SRC" init -q
+    - git -C "$NGINX_SRC" remote add origin
+        "https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/${NGINX_PROJECT_PATH}.git"
+    - git -C "$NGINX_SRC" fetch --depth 1 origin "$NGINX_TAG"
+    - git -C "$NGINX_SRC" checkout --detach FETCH_HEAD
+    - test -f "$NGINX_SRC/auto/configure"
+        && test -f patches/nginx-core-${PATCH_TAG}.patch
+        && patch -d "$NGINX_SRC" -p1 < "patches/nginx-core-${PATCH_TAG}.patch"
+        && git -C "$NGINX_SRC" log -1 --oneline
+    - test -f module/config
+        && mkdir -p nginx/modules/ngx_healthcheck
+        && cp -a module/. nginx/modules/ngx_healthcheck/
+        && test -f nginx/modules/ngx_healthcheck/config
+        && ls -la nginx/modules/ngx_healthcheck
+
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - nginx/
+
+# ---------------------------------------------------------------------------
+build:release:
+  stage: build
+  needs: ["deps:nginx"]
+  script:
+    - ./tests/test-ci-hc.sh build release
+        --build-nginx "$CI_PROJECT_DIR/build/release"
+        --src-nginx "$NGINX_SRC"
+        --module "$NGINX_MODULE"
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - build/release/
+
+build:debug:
+  stage: build
+  needs: ["deps:nginx"]
+  script:
+    - ./tests/test-ci-hc.sh build debug
+        --build-nginx "$CI_PROJECT_DIR/build/debug"
+        --src-nginx "$NGINX_SRC"
+        --module "$NGINX_MODULE"
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - build/debug/
+
+build:asan:
+  stage: build
+  needs: ["deps:nginx"]
+  script:
+    - ./tests/test-ci-hc.sh build asan
+        --build-nginx "$CI_PROJECT_DIR/build/asan"
+        --src-nginx "$NGINX_SRC"
+        --module "$NGINX_MODULE"
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - build/asan/
+
+build:tsan:
+  stage: build
+  needs: ["deps:nginx"]
+  script:
+    - ./tests/test-ci-hc.sh build tsan
+        --build-nginx "$CI_PROJECT_DIR/build/tsan"
+        --src-nginx "$NGINX_SRC"
+        --module "$NGINX_MODULE"
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - build/tsan/
+
+# ---------------------------------------------------------------------------
+test:release:conformance:
+  stage: test
+  needs: ["build:release"]
+  script:
+    - ./tests/test-ci-hc.sh run conformance
+        --build-nginx "$CI_PROJECT_DIR/build/release"
+
+test:debug:conformance:
+  stage: test
+  needs: ["build:debug"]
+  script:
+    - ./tests/test-ci-hc.sh run conformance
+        --build-nginx "$CI_PROJECT_DIR/build/debug"
+
+test:debug:stress:
+  stage: test
+  needs: ["build:debug"]
+  script:
+    - ./tests/test-ci-hc.sh run stress
+        --build-nginx "$CI_PROJECT_DIR/build/debug"
+        --stress-sec "$STRESS_SEC"
+
+test:asan:conformance:
+  stage: test
+  needs: ["build:asan"]
+  script:
+    - ./tests/test-ci-hc.sh run conformance
+        --build-nginx "$CI_PROJECT_DIR/build/asan"
+
+test:asan:stress:
+  stage: test
+  needs: ["build:asan"]
+  script:
+    - ./tests/test-ci-hc.sh run stress
+        --build-nginx "$CI_PROJECT_DIR/build/asan"
+        --stress-sec "$STRESS_SEC"
+
+test:tsan:conformance:
+  stage: test
+  needs: ["build:tsan"]
+  script:
+    - ./tests/test-ci-hc.sh run conformance
+        --build-nginx "$CI_PROJECT_DIR/build/tsan"
+
+test:tsan:stress:
+  stage: test
+  needs: ["build:tsan"]
+  script:
+    - ./tests/test-ci-hc.sh run stress
+        --build-nginx "$CI_PROJECT_DIR/build/tsan"
+        --stress-sec "$STRESS_SEC"
