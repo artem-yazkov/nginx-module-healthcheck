@@ -14,6 +14,7 @@ NGX_SRC="${NGX_SRC:-}"
 MODE_ARG=""
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
 STRESS_SEC="${STRESS_SEC:-30}"
+NGINX_CONFIGURE_ARGS="${NGINX_CONFIGURE_ARGS:-}"
 
 usage() {
     cat << 'EOF'
@@ -60,7 +61,9 @@ Run. --mode needed only if DIR/BUILD_MODE is missing:
 
 Sanitizer runs (asan, tsan): ASan also checks leaks and stack-use-after-return.
 After the run, only reports whose stack mentions ngx_healthcheck* are kept
-and fail the job. ODR and nginx-core hits are counted and dropped.
+and fail the job. ODR, nginx-core, and cycle-pool LSan on exit (ngx_palloc
+from ngx_init_cycle / ngx_conf_parse, including HC directive arrays) are
+counted and dropped. dump_nginx_crash runs only if the test process died.
 
 Options:
   --build-nginx DIR directory with built nginx + .so (required)
@@ -69,6 +72,7 @@ Options:
   --mode MODE       build mode for run
   --jobs N, -j N    make -j (build)
   --stress-sec N    stress duration in seconds (default: 30)
+  --configure-args  extra ./auto/configure flags (or env NGINX_CONFIGURE_ARGS)
 EOF
     exit "${1:-0}"
 }
@@ -116,6 +120,7 @@ while [[ $# -gt 0 ]]; do
         --mode)       MODE_ARG="$(normalize_mode "$2")"; shift 2 ;;
         --jobs|-j)    JOBS="$2"; shift 2 ;;
         --stress-sec) STRESS_SEC="$2"; shift 2 ;;
+        --configure-args) NGINX_CONFIGURE_ARGS="$2"; shift 2 ;;
         -h|--help)    usage 0 ;;
         *)            die "unknown option $1" ;;
     esac
@@ -242,7 +247,7 @@ with_aslr_off() {
 
 run_env_for() {
     # halt_on_error=0 / abort_on_error=0: finish the suite, then keep only
-    # reports whose stacks mention ngx_healthcheck*. nginx-core hits are noise.
+    # real module reports. nginx-core and cycle-pool exit leaks are noise.
     local log="$BIN_DIR/san"
     case "$1" in
         asan)
@@ -266,8 +271,10 @@ sanitizer_log_globs() {
 }
 
 # Keep reports that mention this module in any stack frame.
-# Drop ODR (dynamic ngx_modules) and everything else as nginx-core noise.
-# Prints kept reports to stderr. Returns 2 if any module report was found.
+# Drop ODR (dynamic ngx_modules), nginx-core, and cycle-pool LSan on exit.
+# nginx does not free cycle->pool on SIGTERM; LSan then lists every
+# ngx_palloc from conf parse (including HC match/health_check arrays).
+# Prints kept reports to stderr. Returns 2 if any real module report was found.
 review_sanitizer_logs() {
     local mode="$1"
     shift
@@ -285,7 +292,6 @@ review_sanitizer_logs() {
 import re, sys
 path = sys.argv[1]
 text = open(path, errors="replace").read()
-# module symbols + our source filenames (allocation/race stacks)
 mod = re.compile(
     r"ngx_(?:http_|stream_)?healthcheck"
     r"|ngx_healthcheck_[A-Za-z0-9_]+"
@@ -300,6 +306,21 @@ start = re.compile(
     r"|runtime error:",
     re.I,
 )
+leak_item = re.compile(r"^(?:Direct|Indirect)\s+leak\s+of\s+", re.I)
+pool_alloc = re.compile(
+    r"ngx_palloc|ngx_pcalloc|ngx_pnalloc|ngx_palloc_small|ngx_palloc_large"
+    r"|ngx_palloc_block|ngx_create_pool|ngx_array_init|ngx_array_push"
+    r"|ngx_array_create|ngx_memalign|ngx_alloc\b",
+    re.I,
+)
+cycle = re.compile(
+    r"ngx_init_cycle|ngx_conf_parse|ngx_conf_handler|ngx_conf_read_token"
+    r"|ngx_http_block|ngx_stream_block",
+    re.I,
+)
+odr = re.compile(r"odr-violation", re.I)
+lsan_hdr = re.compile(r"LeakSanitizer", re.I)
+
 blocks, cur = [], []
 for line in text.splitlines(True):
     if start.search(line) and cur:
@@ -311,21 +332,42 @@ if cur:
     blocks.append("".join(cur))
 if not blocks:
     blocks = [text]
-odr = re.compile(r"odr-violation", re.I)
-kept, n_odr, n_core = [], 0, 0
+
+items = []
 for b in blocks:
+    if lsan_hdr.search(b) or leak_item.search(b):
+        parts, buf = [], []
+        for line in b.splitlines(True):
+            if leak_item.match(line) and buf:
+                parts.append("".join(buf))
+                buf = [line]
+            else:
+                buf.append(line)
+        if buf:
+            parts.append("".join(buf))
+        leaks = [p for p in parts if leak_item.search(p)]
+        items.extend(leaks if leaks else [b])
+    else:
+        items.append(b)
+
+kept, n_odr, n_core, n_pool = [], 0, 0, 0
+for b in items:
     if odr.search(b):
         n_odr += 1
+        continue
+    is_leak = bool(leak_item.search(b) or lsan_hdr.search(b))
+    if is_leak and pool_alloc.search(b) and cycle.search(b):
+        n_pool += 1
         continue
     if mod.search(b):
         kept.append(b)
     else:
         n_core += 1
-ignored = n_odr + n_core
+ignored = n_odr + n_core + n_pool
 if ignored:
     print(
         f"==> sanitizer: ignored {ignored} report(s) "
-        f"(odr={n_odr}, nginx-core={n_core})",
+        f"(odr={n_odr}, nginx-core={n_core}, cycle-pool={n_pool})",
         file=sys.stderr,
     )
 if kept:
@@ -520,6 +562,11 @@ do_build() {
     extra+=(--with-http_ssl_module --with-stream --with-stream_ssl_module)
     extra+=(--add-dynamic-module="$MODULE_DIR")
     [[ "$mode" = debug ]] && extra+=(--with-debug)
+    if [[ -n "$NGINX_CONFIGURE_ARGS" ]]; then
+        # shellcheck disable=SC2206
+        extra+=($NGINX_CONFIGURE_ARGS)
+        echo "    extra-cfg $NGINX_CONFIGURE_ARGS"
+    fi
 
     (
         cd "$NGX_SRC"
@@ -591,12 +638,14 @@ do_conformance() {
     chmod +x "$runner" 2>/dev/null || true
     local sanlog="$BIN_DIR/test-conformance.sanitizer.log"
     local rc=0
+    local runner_rc=0
     set +e
     WAIT_SEC="$wait" \
     NGINX_BIN="$BIN_DIR/nginx" \
     NGINX_PREFIX="$BIN_DIR" \
     "$runner" 2>"$sanlog"
-    rc=$?
+    runner_rc=$?
+    rc=$runner_rc
     set -e
     case "$mode" in
         asan|tsan)
@@ -609,10 +658,11 @@ do_conformance() {
             [[ -s "$sanlog" ]] && cat "$sanlog" >&2
             ;;
     esac
-    if [[ "$rc" -ne 0 ]]; then
+    if [[ "$runner_rc" -ne 0 ]]; then
         dump_nginx_crash "$BIN_DIR/nginx" "conformance"
-        exit "$rc"
+        exit "$runner_rc"
     fi
+    [[ "$rc" -eq 0 ]] || exit "$rc"
 }
 
 do_stress() {
