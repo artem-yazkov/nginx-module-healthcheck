@@ -47,13 +47,43 @@ struct ngx_healthcheck_reqmng_s {
     ngx_queue_t                           link;         /* active probe list */
     unsigned                              finalized:1;  /* prevents double _req_finalize */
     unsigned                              in_queue:1;
+
+    /* HTTP keepalive (used only when hc_http->keepalive_time > 0) */
+    ngx_pool_t                           *conn_pool;    /* owns ngx_connection / SSL */
+    ngx_msec_t                            ka_born;
+    unsigned                              http_msg_ready:1;
+    unsigned                              http_chunked:1;
+    unsigned                              http_peer_close:1;
+    unsigned                              http_has_cl:1;
+    unsigned                              http_leftover:1;
+    unsigned                              ka_reused:1;
+    unsigned                              ka_retried:1;
+    off_t                                 http_cl;
 };
 
-/* process-local list of in-flight probes (for exit_process cancel) */
 static ngx_queue_t  ngx_hc_active_probes;
 static ngx_uint_t   ngx_hc_active_probes_init = 0;
 
-/* ================ UDP/TCP/TLS stream processor ================== */
+typedef struct ngx_hc_ka_conn_s {
+    ngx_queue_t              queue;
+    ngx_pool_t              *pool;
+    ngx_connection_t        *c;
+    struct sockaddr_storage  sa;
+    socklen_t                socklen;
+    ngx_str_t                host;
+    unsigned                 ssl:1;
+    ngx_msec_t               born;
+    ngx_msec_t               keepalive_time;
+    ngx_uint_t               zone_epoch;
+    ngx_uint_t              *zone_epoch_slot;
+    ngx_event_t              idle_ev;
+} ngx_hc_ka_conn_t;
+
+static ngx_queue_t  ngx_hc_ka_cache;
+static ngx_uint_t   ngx_hc_ka_cache_init = 0;
+
+static void ngx_hc_ka_drop(ngx_hc_ka_conn_t *ka);
+static void ngx_hc_ka_flush(ngx_uint_t *epoch_slot);
 
 #define REQ_DATA_INIT_SIZE    1024
 #define REQ_DATA_MAX_SIZE    ( 256 * 1024)
@@ -67,8 +97,520 @@ static void      _req_on_write (ngx_event_t  *wev);
 static void      _req_on_read  (ngx_event_t  *rev);
 static ngx_int_t _req_rd_resize(reqmng_ctx_t *ctx);
 static void      _req_finalize (reqmng_ctx_t *ctx, ngx_int_t rc);
+static void      _req_empty_handler(ngx_event_t *ev);
 
-/* Neutral empty handler - safe for both HTTP and stream builds. */
+static ngx_uint_t
+_req_http_ka_enabled(reqmng_ctx_t *ctx)
+{
+    return (ctx->proto_type == NGX_HEALTHCHECK_PROTO_HTTP
+            && ctx->hc_http
+            && ctx->hc_http->keepalive_time > 0);
+}
+
+static void
+_req_ka_cache_init(void)
+{
+    if (!ngx_hc_ka_cache_init) {
+        ngx_queue_init(&ngx_hc_ka_cache);
+        ngx_hc_ka_cache_init = 1;
+    }
+}
+
+static void
+_req_ka_idle_timer(ngx_event_t *ev)
+{
+    ngx_hc_ka_conn_t *ka = ev->data;
+
+    if (ka) {
+        ngx_hc_ka_drop(ka);
+    }
+}
+
+static void
+_req_ka_idle_read(ngx_event_t *rev)
+{
+    ngx_connection_t *c = rev->data;
+    ngx_hc_ka_conn_t *ka;
+    u_char            buf[16];
+
+    if (c == NULL || c->data == NULL) {
+        return;
+    }
+    ka = c->data;
+
+    if (rev->timedout || c->error || rev->error) {
+        ngx_hc_ka_drop(ka);
+        return;
+    }
+
+    (void) c->recv(c, buf, sizeof(buf));
+    ngx_hc_ka_drop(ka);
+}
+
+static void
+ngx_hc_ka_drop(ngx_hc_ka_conn_t *ka)
+{
+    ngx_connection_t *c;
+    ngx_pool_t       *pool;
+
+    if (ka == NULL) {
+        return;
+    }
+
+    if (ka->idle_ev.timer_set) {
+        ngx_del_timer(&ka->idle_ev);
+    }
+
+    if (ka->queue.prev && ka->queue.next) {
+        ngx_queue_remove(&ka->queue);
+        ka->queue.prev = ka->queue.next = NULL;
+    }
+
+    c = ka->c;
+    ka->c = NULL;
+    if (c) {
+        c->data = NULL;
+        if (c->read) {
+            c->read->handler = _req_empty_handler;
+            if (c->read->timer_set) {
+                ngx_del_timer(c->read);
+            }
+        }
+        if (c->write) {
+            c->write->handler = _req_empty_handler;
+            if (c->write->timer_set) {
+                ngx_del_timer(c->write);
+            }
+        }
+        ngx_close_connection(c);
+    }
+
+    pool = ka->pool;
+    ka->pool = NULL;
+    if (pool) {
+        ngx_destroy_pool(pool);
+    }
+}
+
+static void
+ngx_hc_ka_flush(ngx_uint_t *epoch_slot)
+{
+    ngx_queue_t      *q, *next;
+    ngx_hc_ka_conn_t *ka;
+
+    if (!ngx_hc_ka_cache_init) {
+        return;
+    }
+
+    for (q = ngx_queue_head(&ngx_hc_ka_cache);
+         q != ngx_queue_sentinel(&ngx_hc_ka_cache);
+         q = next)
+    {
+        next = ngx_queue_next(q);
+        ka = ngx_queue_data(q, ngx_hc_ka_conn_t, queue);
+
+        if (epoch_slot && ka->zone_epoch_slot != epoch_slot) {
+            continue;
+        }
+        ngx_hc_ka_drop(ka);
+    }
+}
+
+static ngx_int_t
+_req_ka_park(reqmng_ctx_t *ctx)
+{
+    ngx_connection_t *c;
+    ngx_pool_t       *pool;
+    ngx_hc_ka_conn_t *ka;
+    ngx_msec_t        now, remain;
+    u_char           *p;
+
+    c = ctx->conn.connection;
+    pool = ctx->conn_pool;
+    if (c == NULL || pool == NULL || ctx->hc_http == NULL) {
+        return NGX_ERROR;
+    }
+
+    now = ngx_current_msec;
+    if (now < ctx->ka_born
+        || now - ctx->ka_born >= ctx->hc_http->keepalive_time)
+    {
+        return NGX_ERROR;
+    }
+    remain = ctx->hc_http->keepalive_time - (now - ctx->ka_born);
+    if (remain == 0) {
+        return NGX_ERROR;
+    }
+
+    _req_ka_cache_init();
+
+    ka = ngx_pcalloc(pool, sizeof(ngx_hc_ka_conn_t));
+    if (ka == NULL) {
+        return NGX_ERROR;
+    }
+
+    ka->pool = pool;
+    ka->c = c;
+    ka->socklen = ctx->socklen;
+    ngx_memcpy(&ka->sa, &ctx->sockaddr, ctx->socklen);
+    ka->ssl = ctx->ssl ? 1 : 0;
+    ka->born = ctx->ka_born;
+    ka->keepalive_time = ctx->hc_http->keepalive_time;
+    ka->zone_epoch = ctx->zone_epoch;
+    ka->zone_epoch_slot = ctx->zone_epoch_slot;
+
+    if (ctx->host.len) {
+        p = ngx_pnalloc(pool, ctx->host.len + 1);
+        if (p == NULL) {
+            return NGX_ERROR;
+        }
+        ngx_memcpy(p, ctx->host.data, ctx->host.len);
+        p[ctx->host.len] = '\0';
+        ka->host.data = p;
+        ka->host.len = ctx->host.len;
+    }
+
+    ka->idle_ev.handler = _req_ka_idle_timer;
+    ka->idle_ev.data = ka;
+    ka->idle_ev.log = c->log ? c->log : ctx->log;
+    ngx_add_timer(&ka->idle_ev, remain);
+
+    c->data = ka;
+    c->pool = pool;
+    if (c->read) {
+        c->read->handler = _req_ka_idle_read;
+        if (c->read->timer_set) {
+            ngx_del_timer(c->read);
+        }
+        if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
+            if (ka->idle_ev.timer_set) {
+                ngx_del_timer(&ka->idle_ev);
+            }
+            ka->c = NULL;
+            return NGX_ERROR;
+        }
+    }
+    if (c->write) {
+        c->write->handler = _req_empty_handler;
+        if (c->write->timer_set) {
+            ngx_del_timer(c->write);
+        }
+    }
+
+    ngx_queue_insert_tail(&ngx_hc_ka_cache, &ka->queue);
+
+    ctx->conn_pool = NULL;
+    ctx->conn.connection = NULL;
+    return NGX_OK;
+}
+
+static ngx_connection_t *
+ngx_hc_ka_take(reqmng_ctx_t *ctx)
+{
+    ngx_queue_t      *q, *next;
+    ngx_hc_ka_conn_t *ka;
+    ngx_connection_t *c;
+    ngx_msec_t        now;
+    ngx_uint_t        want_ssl;
+
+    if (!ngx_hc_ka_cache_init || !_req_http_ka_enabled(ctx)) {
+        return NULL;
+    }
+
+    now = ngx_current_msec;
+    want_ssl = ctx->ssl ? 1 : 0;
+
+    for (q = ngx_queue_head(&ngx_hc_ka_cache);
+         q != ngx_queue_sentinel(&ngx_hc_ka_cache);
+         q = next)
+    {
+        next = ngx_queue_next(q);
+        ka = ngx_queue_data(q, ngx_hc_ka_conn_t, queue);
+
+        if (ka->zone_epoch_slot != NULL
+            && ka->zone_epoch != 0
+            && *ka->zone_epoch_slot != ka->zone_epoch)
+        {
+            ngx_hc_ka_drop(ka);
+            continue;
+        }
+
+        if (now < ka->born
+            || now - ka->born >= ka->keepalive_time
+            || now - ka->born >= ctx->hc_http->keepalive_time)
+        {
+            ngx_hc_ka_drop(ka);
+            continue;
+        }
+
+        if (ka->socklen != ctx->socklen
+            || ngx_memcmp(&ka->sa, &ctx->sockaddr, ctx->socklen) != 0
+            || ka->ssl != want_ssl)
+        {
+            continue;
+        }
+
+        if (ka->host.len != ctx->host.len
+            || (ka->host.len
+                && ngx_memcmp(ka->host.data, ctx->host.data, ka->host.len) != 0))
+        {
+            continue;
+        }
+
+        c = ka->c;
+        if (c == NULL || c->fd == (ngx_socket_t) -1 || c->error || c->close) {
+            ngx_hc_ka_drop(ka);
+            continue;
+        }
+
+        if (ka->idle_ev.timer_set) {
+            ngx_del_timer(&ka->idle_ev);
+        }
+        ngx_queue_remove(&ka->queue);
+        ka->queue.prev = ka->queue.next = NULL;
+        ka->c = NULL;
+
+        ctx->conn_pool = ka->pool;
+        ka->pool = NULL;
+        ctx->ka_born = ka->born;
+        ctx->ka_reused = 1;
+        return c;
+    }
+
+    return NULL;
+}
+
+static ngx_int_t
+_req_ka_reuse(reqmng_ctx_t *ctx)
+{
+    ngx_connection_t *c;
+
+    c = ngx_hc_ka_take(ctx);
+    if (c == NULL) {
+        return NGX_DECLINED;
+    }
+
+    ngx_memzero(&ctx->conn, sizeof(ctx->conn));
+    ctx->conn.sockaddr = (struct sockaddr *) &ctx->sockaddr;
+    ctx->conn.socklen = ctx->socklen;
+    ctx->conn.name = &ctx->conn_name;
+    ctx->conn.log = ctx->log;
+    ctx->conn.connection = c;
+
+    c->data = ctx;
+    if (c->write) {
+        c->write->handler = _req_on_write;
+    }
+    if (c->read) {
+        c->read->handler = _req_on_read;
+    }
+
+    ctx->recv_data = NULL;
+    ctx->http_msg_ready = 0;
+    ctx->http_chunked = 0;
+    ctx->http_peer_close = 0;
+    ctx->http_has_cl = 0;
+    ctx->http_leftover = 0;
+    ctx->result = NGX_EAGAIN;
+
+    if (ctx->send_data) {
+        ctx->send_data->pos = ctx->send_data->start;
+    }
+
+    if (c->write) {
+        ngx_add_timer(c->write, ctx->tmout_write);
+    }
+    if (c->read) {
+        ngx_add_timer(c->read, ctx->tmout_read);
+    }
+
+    if (c->write) {
+        _req_on_write(c->write);
+    }
+    return NGX_OK;
+}
+
+static ngx_int_t
+_req_ka_try_retry(reqmng_ctx_t *ctx)
+{
+    ngx_connection_t *c;
+
+    if (ctx == NULL || ctx->finalized
+        || !ctx->ka_reused || ctx->ka_retried)
+    {
+        return NGX_DECLINED;
+    }
+
+    if (ctx->recv_data
+        && ctx->recv_data->last > ctx->recv_data->pos)
+    {
+        return NGX_DECLINED;
+    }
+
+    ctx->ka_retried = 1;
+    ctx->ka_reused = 0;
+
+    c = ctx->conn.connection;
+    if (c) {
+        c->data = NULL;
+        if (c->read) {
+            c->read->handler = _req_empty_handler;
+            if (c->read->timer_set) {
+                ngx_del_timer(c->read);
+            }
+        }
+        if (c->write) {
+            c->write->handler = _req_empty_handler;
+            if (c->write->timer_set) {
+                ngx_del_timer(c->write);
+            }
+        }
+        ngx_close_connection(c);
+        ctx->conn.connection = NULL;
+    }
+
+    if (ctx->conn_pool) {
+        ngx_destroy_pool(ctx->conn_pool);
+        ctx->conn_pool = NULL;
+    }
+
+    ctx->ka_born = 0;
+    ctx->recv_data = NULL;
+    ctx->http_msg_ready = 0;
+    ctx->http_chunked = 0;
+    ctx->http_peer_close = 0;
+    ctx->http_has_cl = 0;
+    ctx->http_leftover = 0;
+    ctx->result = NGX_EAGAIN;
+
+    if (ctx->send_data) {
+        ctx->send_data->pos = ctx->send_data->start;
+    }
+
+    ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
+                  "_req_ka_try_retry:: reused conn dead, reconnect %V",
+                  &ctx->conn_name);
+
+    return _req_start(ctx);
+}
+
+static ngx_int_t
+_req_http_try_complete(reqmng_ctx_t *ctx)
+{
+    u_char      *p, *last, *hdr_end, *line, *eol, *colon;
+    ngx_int_t    cl;
+    size_t       body_got, nlen, vlen;
+
+    if (ctx->recv_data == NULL) {
+        return NGX_AGAIN;
+    }
+
+    p = ctx->recv_data->pos;
+    last = ctx->recv_data->last;
+    if (last < p + 4) {
+        return NGX_AGAIN;
+    }
+
+    hdr_end = NULL;
+    for (line = p; line + 3 < last; line++) {
+        if (line[0] == '\r' && line[1] == '\n'
+            && line[2] == '\r' && line[3] == '\n')
+        {
+            hdr_end = line + 4;
+            break;
+        }
+    }
+    if (hdr_end == NULL) {
+        return NGX_AGAIN;
+    }
+
+    ctx->http_chunked = 0;
+    ctx->http_peer_close = 0;
+    ctx->http_has_cl = 0;
+    ctx->http_cl = 0;
+
+    line = p;
+    eol = ngx_strlchr(line, hdr_end, '\n');
+    if (eol == NULL) {
+        return NGX_AGAIN;
+    }
+    if (eol - line >= 8 && ngx_strncmp(line, (u_char *) "HTTP/1.0", 8) == 0) {
+        ctx->http_peer_close = 1;
+    }
+
+    line = eol + 1;
+    while (line + 1 < hdr_end) {
+        if (line[0] == '\r' && line[1] == '\n') {
+            break;
+        }
+        eol = ngx_strlchr(line, hdr_end, '\n');
+        if (eol == NULL) {
+            break;
+        }
+        colon = ngx_strlchr(line, eol, ':');
+        if (colon) {
+            nlen = (size_t) (colon - line);
+            while (nlen && (line[nlen - 1] == ' ' || line[nlen - 1] == '\t')) {
+                nlen--;
+            }
+            colon++;
+            while (colon < eol && (*colon == ' ' || *colon == '\t')) {
+                colon++;
+            }
+            vlen = (size_t) (eol - colon);
+            if (vlen && colon[vlen - 1] == '\r') {
+                vlen--;
+            }
+
+            if (nlen == 14
+                && ngx_strncasecmp(line, (u_char *) "Content-Length", 14) == 0)
+            {
+                cl = ngx_atoi(colon, vlen);
+                if (cl == NGX_ERROR || cl < 0) {
+                    return NGX_ERROR;
+                }
+                ctx->http_has_cl = 1;
+                ctx->http_cl = cl;
+            } else if (nlen == 17
+                       && ngx_strncasecmp(line,
+                                          (u_char *) "Transfer-Encoding",
+                                          17) == 0)
+            {
+                if (ngx_strlcasestrn(colon, colon + vlen,
+                                    (u_char *) "chunked", 6) != NULL)
+                {
+                    ctx->http_chunked = 1;
+                }
+            } else if (nlen == 10
+                       && ngx_strncasecmp(line, (u_char *) "Connection", 10)
+                          == 0)
+            {
+                if (ngx_strlcasestrn(colon, colon + vlen,
+                                    (u_char *) "close", 4) != NULL)
+                {
+                    ctx->http_peer_close = 1;
+                }
+            }
+        }
+        line = eol + 1;
+    }
+
+    if (ctx->http_chunked || !ctx->http_has_cl) {
+        return NGX_AGAIN;
+    }
+
+    body_got = (size_t) (last - hdr_end);
+    if (body_got < (size_t) ctx->http_cl) {
+        return NGX_AGAIN;
+    }
+    if (body_got > (size_t) ctx->http_cl) {
+        ctx->http_leftover = 1;
+        ctx->recv_data->last = hdr_end + (size_t) ctx->http_cl;
+    }
+    ctx->http_msg_ready = 1;
+    return NGX_OK;
+}
+
 static void
 _req_empty_handler(ngx_event_t *ev)
 {
@@ -100,7 +642,17 @@ _req_start(ngx_healthcheck_reqmng_t *ctx)
     }
     ngx_connection_t *conn = ctx->conn.connection;
     conn->data = ctx;
-    conn->pool = ctx->pool;
+    if (_req_http_ka_enabled(ctx)) {
+        ctx->conn_pool = ngx_create_pool(1024, ctx->log);
+        if (ctx->conn_pool == NULL) {
+            _req_finalize(ctx, NGX_ERROR);
+            return NGX_ERROR;
+        }
+        conn->pool = ctx->conn_pool;
+        ctx->ka_born = ngx_current_msec;
+    } else {
+        conn->pool = ctx->pool;
+    }
     conn->write->handler = _req_on_write;
     conn->read->handler  = _req_on_read;
 
@@ -138,7 +690,7 @@ _req_ssl_init(reqmng_ctx_t *ctx)
     }
 
     /*
-     * SNI: use host without port.  Skip pure numeric IPs — many servers
+     * SNI: use host without port.  Skip pure numeric IPs  many servers
      * reject IP-literal SNI and the handshake would fail for no good reason.
      * Hostname-looking strings (contain a letter) get SNI set.
      */
@@ -221,11 +773,21 @@ _req_on_write(ngx_event_t  *wev)
     if (wev->timedout) {
         ngx_log_debug(NGX_LOG_DEBUG_HTTP, wev->log, NGX_ETIMEDOUT,
                       "_req_on_write:: connect/send timeout to %V", &ctx->conn_name);
+        if (ctx->send_data == NULL
+            || ctx->send_data->pos == ctx->send_data->start)
+        {
+            if (_req_ka_try_retry(ctx) != NGX_DECLINED) {
+                return;
+            }
+        }
         _req_finalize(ctx, NGX_ETIMEDOUT);
         return;
     }
 
     if (c->error || wev->error) {
+        if (_req_ka_try_retry(ctx) != NGX_DECLINED) {
+            return;
+        }
         _req_finalize(ctx, NGX_ERROR);
         return;
     }
@@ -235,7 +797,7 @@ _req_on_write(ngx_event_t  *wev)
      * Required for the pure-TCP success-after-connect path (no send()),
      * and as a portable fallback when the event module has not yet
      * marked c->error / wev->error.  Only check while nothing has been
-     * written yet — after the first successful send the socket is known
+     * written yet  after the first successful send the socket is known
      * to be connected.
      */
     if (ctx->send_data == NULL
@@ -254,6 +816,9 @@ _req_on_write(ngx_event_t  *wev)
             ngx_log_debug(NGX_LOG_DEBUG_HTTP, wev->log, err,
                           "_req_on_write:: connect failed to %V",
                           &ctx->conn_name);
+            if (_req_ka_try_retry(ctx) != NGX_DECLINED) {
+                return;
+            }
             _req_finalize(ctx, NGX_ERROR);
             return;
         }
@@ -262,6 +827,9 @@ _req_on_write(ngx_event_t  *wev)
     if (ctx->ssl) {
         if (!c->ssl) {
             if (_req_ssl_init(ctx) != NGX_OK) {
+                if (_req_ka_try_retry(ctx) != NGX_DECLINED) {
+                    return;
+                }
                 _req_finalize(ctx, NGX_ERROR);
             }
             return;
@@ -312,6 +880,9 @@ _req_on_write(ngx_event_t  *wev)
     sent = c->send(c, ctx->send_data->pos, size);
 
     if (sent == NGX_ERROR) {
+        if (_req_ka_try_retry(ctx) != NGX_DECLINED) {
+            return;
+        }
         _req_finalize(ctx, NGX_ERROR);
         return;
     }
@@ -319,13 +890,11 @@ _req_on_write(ngx_event_t  *wev)
         ctx->send_data->pos += sent;
 
         if ((size_t) sent == (size_t) size) {
-            /* all data was sent */
             if (wev->timer_set) {
                 ngx_del_timer(wev);
             }
             wev->handler = _req_empty_handler;
 
-            /* pure TCP without match: success right after connect */
             if (ctx->proto_type == NGX_HEALTHCHECK_PROTO_TCP
                 && ctx->hc_stream && ctx->hc_stream->match == NULL)
             {
@@ -370,7 +939,6 @@ _req_on_read(ngx_event_t  *rev)
     ctx = c->data;
 
     if (rev->timedout) {
-        /* empty / missing buffer => fail; any received data => success */
         if (!ctx->recv_data
             || ctx->recv_data->last == ctx->recv_data->pos)
         {
@@ -384,6 +952,9 @@ _req_on_read(ngx_event_t  *rev)
     }
 
     if (c->error || rev->error) {
+        if (_req_ka_try_retry(ctx) != NGX_DECLINED) {
+            return;
+        }
         _req_finalize(ctx, NGX_ERROR);
         return;
     }
@@ -400,6 +971,18 @@ _req_on_read(ngx_event_t  *rev)
 
         if (n > 0) {
             ctx->recv_data->last += n;
+            if (_req_http_ka_enabled(ctx)) {
+                ngx_int_t  hrc = _req_http_try_complete(ctx);
+
+                if (hrc == NGX_OK) {
+                    _req_finalize(ctx, NGX_OK);
+                    return;
+                }
+                if (hrc == NGX_ERROR) {
+                    _req_finalize(ctx, NGX_ERROR);
+                    return;
+                }
+            }
             continue;
         }
 
@@ -411,11 +994,19 @@ _req_on_read(ngx_event_t  *rev)
         }
 
         if (n == 0) {
-            /* Clean close: OK for TCP/UDP; HTTP/gRPC re-check emptiness later. */
+            if ((!ctx->recv_data
+                 || ctx->recv_data->last == ctx->recv_data->pos)
+                && _req_ka_try_retry(ctx) != NGX_DECLINED)
+            {
+                return;
+            }
             _req_finalize(ctx, NGX_OK);
             return;
         }
 
+        if (_req_ka_try_retry(ctx) != NGX_DECLINED) {
+            return;
+        }
         _req_finalize(ctx, NGX_ERROR);
         return;
     }
@@ -473,7 +1064,6 @@ _req_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
     }
 
     ctx->result = rc;
-    /* Empty body: fail for HTTP/gRPC; pure TCP may be empty; pure UDP is checked in on_complete. */
     if ((ctx->result == NGX_OK) &&
         (!ctx->recv_data || (ctx->recv_data->last == ctx->recv_data->pos)))
     {
@@ -484,16 +1074,8 @@ _req_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
         }
     }
 
-    /*
-     * Disarm the connection before destroying the pool.
-     * A sibling event (posted read/write/timer) must not touch ctx after
-     * ngx_destroy_pool().  Setting c->data = NULL + empty handlers makes
-     * any late invocation a no-op.
-     */
     c = ctx->conn.connection;
     if (c) {
-        c->data = NULL;
-
         if (c->read) {
             c->read->handler = _req_empty_handler;
             if (c->read->timer_set) {
@@ -506,39 +1088,56 @@ _req_finalize(reqmng_ctx_t *ctx, ngx_int_t rc)
                 ngx_del_timer(c->write);
             }
         }
-
-        ngx_close_connection(c);
-        ctx->conn.connection = NULL;
     }
 
-    /*
-     * User / protocol completion callback must run while the pool
-     * (and therefore ctx / conn_name / buffers) is still alive.
-     */
     if (ctx->on_complete) {
         ctx->on_complete(ctx);
         ctx->on_complete = NULL;
+    }
+
+    if (c && ctx->result == NGX_OK
+        && _req_http_ka_enabled(ctx)
+        && ctx->http_msg_ready
+        && !ctx->http_chunked
+        && !ctx->http_peer_close
+        && !ctx->http_leftover
+        && ctx->conn_pool)
+    {
+        if (_req_ka_park(ctx) != NGX_OK) {
+            c = ctx->conn.connection;
+            if (c) {
+                c->data = NULL;
+                ngx_close_connection(c);
+                ctx->conn.connection = NULL;
+            }
+            if (ctx->conn_pool) {
+                ngx_destroy_pool(ctx->conn_pool);
+                ctx->conn_pool = NULL;
+            }
+        }
+    } else if (c) {
+        c->data = NULL;
+        ngx_close_connection(c);
+        ctx->conn.connection = NULL;
+        if (ctx->conn_pool) {
+            ngx_destroy_pool(ctx->conn_pool);
+            ctx->conn_pool = NULL;
+        }
+    } else if (ctx->conn_pool) {
+        ngx_destroy_pool(ctx->conn_pool);
+        ctx->conn_pool = NULL;
     }
 
     pool = ctx->pool;
     ctx->pool = NULL;
 
     if (pool) {
-        /* destroys the temporary pool and the reqmng object itself */
         ngx_destroy_pool(pool);
     }
-    /* ctx is invalid after this point */
 }
 
 /* ================ Common Management ================== */
 
-/*
- * Stream payload (Plus-compatible):
- *   match.send set            -> that buffer
- *   match without send        -> 0 (server speaks first / connect-only)
- *   no match, UDP             -> "nginx health check"
- *   no match, TCP/TLS         -> 0 (connect-only)
- */
 static size_t
 _reqmng_stream_payload(reqmng_ctx_t *ctx, ngx_uint_t is_udp,
                        char **req_data)
@@ -601,15 +1200,21 @@ _reqmng_http_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
     ngx_str_t uri  = (ctx->hc_http && ctx->hc_http->uri.len)
                      ? ctx->hc_http->uri
                      : (ngx_str_t)ngx_string("/");
-    /* fmt length upper bound: fixed text + uri + host */
-    static const char req_fmt[] =
+    static const char req_fmt_close[] =
         "GET %V HTTP/1.1\r\n"
         "Host: %V\r\n"
         "User-Agent: nginx-healthcheck\r\n"
         "Connection: close\r\n\r\n";
+    static const char req_fmt_ka[] =
+        "GET %V HTTP/1.1\r\n"
+        "Host: %V\r\n"
+        "User-Agent: nginx-healthcheck\r\n"
+        "Connection: keep-alive\r\n\r\n";
+    const char *req_fmt = (ctx->hc_http && ctx->hc_http->keepalive_time > 0)
+                          ? req_fmt_ka : req_fmt_close;
 
     if (!size) {
-        return sizeof(req_fmt) + uri.len + host.len;
+        return sizeof(req_fmt_ka) + uri.len + host.len;
     }
 
     u_char *end = ngx_slprintf(data, data + size, req_fmt, &uri, &host);
@@ -619,32 +1224,19 @@ _reqmng_http_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 static size_t
 _reqmng_grpc_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
 {
-    /*
-     * Build a minimal valid HTTP/2 request for grpc.health.v1.Health/Check
-     * with an empty HealthCheckRequest.
-     *
-     * Variable parts:
-     *   :scheme    = "https" when TLS is used, otherwise "http"
-     *   :authority = peer host (prefer host without port, fall back to conn_name)
-     *
-     * Frame layout:
-     *   preface (24) + SETTINGS (9) + HEADERS (9 + hpack) + DATA (9 + 5)
-     */
-
     ngx_str_t authority = ctx->host.len ? ctx->host
                                         : (ctx->conn_name.len ? ctx->conn_name
                                                               : (ngx_str_t)ngx_string("localhost"));
     ngx_str_t scheme    = ctx->ssl ? (ngx_str_t)ngx_string("https")
                                    : (ngx_str_t)ngx_string("http");
 
-    /* Fixed HPACK pieces (literal, no indexing, no Huffman) */
     static const u_char h_method[] = {
-        0x00, 0x07, 0x3a, 0x6d, 0x65, 0x74, 0x68, 0x6f, 0x64,  /* :method */
-        0x04, 0x50, 0x4f, 0x53, 0x54                             /* POST */
+        0x00, 0x07, 0x3a, 0x6d, 0x65, 0x74, 0x68, 0x6f, 0x64,
+        0x04, 0x50, 0x4f, 0x53, 0x54
     };
     static const u_char h_path[] = {
-        0x00, 0x05, 0x3a, 0x70, 0x61, 0x74, 0x68,                 /* :path */
-        0x1c,                                                      /* len=28 */
+        0x00, 0x05, 0x3a, 0x70, 0x61, 0x74, 0x68,
+        0x1c,
         '/', 'g', 'r', 'p', 'c', '.', 'h', 'e', 'a', 'l', 't', 'h',
         '.', 'v', '1', '.', 'H', 'e', 'a', 'l', 't', 'h', '/', 'C',
         'h', 'e', 'c', 'k'
@@ -658,132 +1250,136 @@ _reqmng_grpc_generate(reqmng_ctx_t *ctx, u_char *data, size_t size)
         0x08, 't', 'r', 'a', 'i', 'l', 'e', 'r', 's'
     };
 
-    /* :scheme HPACK header size: 1 + 1+7 + 1 + scheme.len */
-    size_t scheme_hpack = 1 + 8 + 1 + scheme.len;          /* 0x00 0x07 :scheme + len + value */
-    /* :authority HPACK: 1 + 1+10 + 1 + authority.len */
+    size_t scheme_hpack = 1 + 8 + 1 + scheme.len;
     size_t auth_hpack   = 1 + 11 + 1 + authority.len;
 
     size_t hpack_len = sizeof(h_method) + sizeof(h_path)
                      + scheme_hpack + auth_hpack
                      + sizeof(h_ctype) + sizeof(h_te);
 
-    size_t total = 24                          /* preface */
-                 + 9                           /* SETTINGS */
-                 + 9 + hpack_len               /* HEADERS */
-                 + 9 + 5;                      /* DATA (empty msg) */
+    size_t total = 24 + 9 + 9 + hpack_len + 9 + 5;
 
-    if (!data || size < total) {
+    if (!size) {
         return total;
+    }
+    if (size < total) {
+        return 0;
     }
 
     u_char *p = data;
-
-    /* HTTP/2 connection preface */
-    static const u_char preface[25] =
+    static const u_char preface[24] =
         "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     p = ngx_cpymem(p, preface, 24);
 
-    /* SETTINGS frame, empty */
-    *p++ = 0x00; *p++ = 0x00; *p++ = 0x00;     /* length = 0 */
-    *p++ = 0x04;                               /* type = SETTINGS */
-    *p++ = 0x00;                               /* flags */
-    *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; /* stream = 0 */
+    /* empty SETTINGS */
+    *p++ = 0; *p++ = 0; *p++ = 0;
+    *p++ = 0x04;
+    *p++ = 0x00;
+    *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0;
 
-    /* HEADERS frame header */
-    *p++ = (u_char)((hpack_len >> 16) & 0xff);
-    *p++ = (u_char)((hpack_len >>  8) & 0xff);
-    *p++ = (u_char)( hpack_len        & 0xff);
-    *p++ = 0x01;                               /* type = HEADERS */
-    *p++ = 0x04;                               /* flags = END_HEADERS */
-    *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; *p++ = 0x01; /* stream = 1 */
+    /* HEADERS stream 1, END_HEADERS */
+    *p++ = (u_char) ((hpack_len >> 16) & 0xff);
+    *p++ = (u_char) ((hpack_len >> 8) & 0xff);
+    *p++ = (u_char) (hpack_len & 0xff);
+    *p++ = 0x01;
+    *p++ = 0x04;
+    *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 1;
 
-    /* HPACK payload */
     p = ngx_cpymem(p, h_method, sizeof(h_method));
-    p = ngx_cpymem(p, h_path,   sizeof(h_path));
+    p = ngx_cpymem(p, h_path, sizeof(h_path));
 
-    /* :scheme */
     *p++ = 0x00;
     *p++ = 0x07;
-    p = ngx_cpymem(p, (u_char *)":scheme", 7);
-    *p++ = (u_char)scheme.len;
+    p = ngx_cpymem(p, (u_char *) ":scheme", 7);
+    *p++ = (u_char) scheme.len;
     p = ngx_cpymem(p, scheme.data, scheme.len);
 
-    /* :authority */
     *p++ = 0x00;
     *p++ = 0x0a;
-    p = ngx_cpymem(p, (u_char *)":authority", 10);
-    *p++ = (u_char)authority.len;
+    p = ngx_cpymem(p, (u_char *) ":authority", 10);
+    *p++ = (u_char) authority.len;
     p = ngx_cpymem(p, authority.data, authority.len);
 
     p = ngx_cpymem(p, h_ctype, sizeof(h_ctype));
-    p = ngx_cpymem(p, h_te,    sizeof(h_te));
+    p = ngx_cpymem(p, h_te, sizeof(h_te));
 
-    /* DATA frame: empty protobuf HealthCheckRequest, END_STREAM */
-    *p++ = 0x00; *p++ = 0x00; *p++ = 0x05;     /* length = 5 */
-    *p++ = 0x00;                               /* type = DATA */
-    *p++ = 0x01;                               /* flags = END_STREAM */
-    *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; *p++ = 0x01; /* stream = 1 */
-    *p++ = 0x00;                               /* compressed = 0 */
-    *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; /* msg_len = 0 */
+    /* DATA stream 1, END_STREAM, uncompressed empty protobuf */
+    *p++ = 0; *p++ = 0; *p++ = 5;
+    *p++ = 0x00;
+    *p++ = 0x01;
+    *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 1;
+    *p++ = 0x00;
+    *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0;
 
-    return (size_t)(p - data);
+    return (size_t) (p - data);
 }
 
 static void
 _reqmng_on_complete(reqmng_ctx_t *ctx)
 {
-    /* zone stopped/recreated: do not touch SHM pointers */
-    if (ctx->zone_epoch == 0
-        || ctx->zone_epoch_slot == NULL
-        || *ctx->zone_epoch_slot != ctx->zone_epoch)
-    {
+    ngx_healthcheck_reqmng_info_t  info;
+
+    if (ctx->u_on_complete == NULL) {
         return;
     }
 
-    if (ctx->u_on_complete) {
-        ngx_healthcheck_reqmng_info_t info = {
-            .module_type =  ctx->module_type,
-            .proto_type  =  ctx->proto_type,
-            .conn_name   = &ctx->conn_name,
-            .reqmng      =  ctx,
-            .result      =  ctx->result,
-            .u_data_ctx  = ctx->u_data_ctx,
-            .u_data_pool = ctx->u_data_pool,
-            .u_data      = ctx->u_data,
-        };
-        ctx->u_on_complete(&info);
-    }
+    ngx_memzero(&info, sizeof(info));
+    info.module_type = ctx->module_type;
+    info.proto_type  = ctx->proto_type;
+    info.sockaddr    = (struct sockaddr *) &ctx->sockaddr;
+    info.socklen     = ctx->socklen;
+    info.conn_name   = &ctx->conn_name;
+    info.reqmng      = ctx;
+    info.result      = ctx->result;
+    info.u_data_ctx  = ctx->u_data_ctx;
+    info.u_data_pool = ctx->u_data_pool;
+    info.u_data      = ctx->u_data;
+
+    ctx->u_on_complete(&info);
+    ctx->u_on_complete = NULL;
 }
 
 static void
 _reqmng_udp_tcp_on_complete_check_match(reqmng_ctx_t *ctx)
 {
-    if (ctx->recv_data) {
-        size_t    len  = ctx->recv_data->last - ctx->recv_data->pos;
-        ngx_str_t recv = { .len = len, .data = ctx->recv_data->pos };
-        ngx_healthcheck_stream_match_t *m = ctx->hc_stream->match;
+    ngx_healthcheck_stream_match_t *m = ctx->hc_stream->match;
+    ngx_str_t                      *expect;
+    ngx_regex_t                   **expect_re;
+    ngx_uint_t                     *expect_cmp;
+    ngx_str_t                       recv;
+    ngx_uint_t                      i;
 
-        for (ngx_uint_t ie = 0; ie < m->expect.nelts; ie++) {
-            ngx_str_t   *expect = (ngx_str_t *)m->expect.elts + ie;
-            ngx_regex_t *expect_re = *((ngx_regex_t **)m->expect_re.elts + ie);
-            ngx_uint_t  *expect_cmp = (ngx_uint_t *)m->expect_cmp.elts + ie;
+    if (m && m->expect.nelts) {
+        expect = m->expect.elts;
+        expect_re = m->expect_re.elts;
+        expect_cmp = m->expect_cmp.elts;
 
+        recv.data = ctx->recv_data ? ctx->recv_data->pos : (u_char *) "";
+        recv.len  = ctx->recv_data ? (size_t)(ctx->recv_data->last - ctx->recv_data->pos) : 0;
+
+        ctx->result = NGX_OK;
+        for (i = 0; i < m->expect.nelts; i++) {
             if (*expect_cmp == NGX_HEALTHCHECK_CMP_EQ) {
-                ctx->result = ngx_healthcheck_strcmp_str(&recv, expect) == 0 ? NGX_OK : NGX_ERROR;
-
+                ctx->result = (recv.len == expect->len
+                               && ngx_memcmp(recv.data, expect->data, recv.len) == 0)
+                              ? NGX_OK : NGX_ERROR;
             } else if (*expect_cmp == NGX_HEALTHCHECK_CMP_NE) {
-                ctx->result = ngx_healthcheck_strcmp_str(&recv, expect) != 0 ? NGX_OK : NGX_ERROR;
-
+                ctx->result = (recv.len == expect->len
+                               && ngx_memcmp(recv.data, expect->data, recv.len) == 0)
+                              ? NGX_ERROR : NGX_OK;
             } else if (*expect_cmp == NGX_HEALTHCHECK_CMP_LK) {
-                ctx->result = ngx_regex_exec(expect_re, &recv, NULL, 0) >= 0 ? NGX_OK : NGX_ERROR;
-
+                ctx->result = ngx_regex_exec(*expect_re, &recv, NULL, 0) >= 0
+                              ? NGX_OK : NGX_ERROR;
             } else if (*expect_cmp == NGX_HEALTHCHECK_CMP_NL) {
-                ctx->result = ngx_regex_exec(expect_re, &recv, NULL, 0) == NGX_REGEX_NO_MATCHED ?
-                        NGX_OK : NGX_ERROR;
+                ctx->result = ngx_regex_exec(*expect_re, &recv, NULL, 0)
+                              == NGX_REGEX_NO_MATCHED ? NGX_OK : NGX_ERROR;
             }
             if (ctx->result != NGX_OK) {
                 break;
             }
+            expect++;
+            expect_re++;
+            expect_cmp++;
         }
     } else {
         ctx->result = NGX_ERROR;
@@ -798,7 +1394,6 @@ _reqmng_udp_on_complete(reqmng_ctx_t *ctx)
             _reqmng_udp_tcp_on_complete_check_match(ctx);
 
         } else if (ctx->hc_stream) {
-            /* pure UDP: require a non-empty reply */
             if (ctx->recv_data
                 && ctx->recv_data->last > ctx->recv_data->pos)
             {
@@ -826,7 +1421,6 @@ _reqmng_tcp_on_complete(reqmng_ctx_t *ctx)
             _reqmng_udp_tcp_on_complete_check_match(ctx);
 
         } else if (ctx->hc_stream) {
-            /* pure TCP (no match): successful connect / clean close is enough */
             ctx->result = NGX_OK;
         } else {
             ctx->result = NGX_ERROR;
@@ -857,118 +1451,116 @@ _reqmng_http_on_complete_check_code(reqmng_ctx_t *ctx, ngx_str_t *version, ngx_s
         return ctx->result;
     }
 
-    if (!ctx->hc_http->match) {
+    if (ctx->hc_http->match == NULL) {
         ctx->result = (code_i >= 200 && code_i < 400) ? NGX_OK : NGX_ERROR;
-    } else {
-        ngx_array_t *codes_max = &ctx->hc_http->match->stat_codes_max;
-        ngx_array_t *codes_min = &ctx->hc_http->match->stat_codes_min;
-        ngx_array_t *codes_not = &ctx->hc_http->match->stat_codes_not;
-        ngx_uint_t   has_positive = 0;
-        ngx_uint_t   matched_positive = 0;
-        ngx_uint_t   matched_negative = 0;
+        return ctx->result;
+    }
 
-        /* Negatives: any match fails. Positives: OR across ranges. */
-        for (ngx_uint_t ic = 0; ic < codes_max->nelts; ic++) {
-            ngx_uint_t *code_max = (ngx_uint_t *)codes_max->elts + ic;
-            ngx_uint_t *code_min = (ngx_uint_t *)codes_min->elts + ic;
-            ngx_uint_t *code_not = (ngx_uint_t *)codes_not->elts + ic;
-            ngx_uint_t  in_range = ((ngx_uint_t)code_i >= *code_min
-                                   && (ngx_uint_t)code_i <= *code_max);
+    {
+        ngx_healthcheck_http_match_t *m = ctx->hc_http->match;
+        ngx_uint_t                   *mins = m->stat_codes_min.elts;
+        ngx_uint_t                   *maxs = m->stat_codes_max.elts;
+        ngx_uint_t                   *nots = m->stat_codes_not.elts;
+        ngx_uint_t                    i, has_pos = 0, matched_pos = 0;
 
-            if (*code_not) {
-                if (in_range) {
-                    matched_negative = 1;
+        if (m->stat_codes_min.nelts == 0) {
+            ctx->result = NGX_OK;
+            return ctx->result;
+        }
+
+        for (i = 0; i < m->stat_codes_min.nelts; i++) {
+            ngx_uint_t lo = mins[i];
+            ngx_uint_t hi = (m->stat_codes_max.nelts > i) ? maxs[i] : lo;
+            ngx_uint_t in = ((ngx_uint_t) code_i >= lo
+                             && (ngx_uint_t) code_i <= hi);
+            ngx_uint_t is_not = (m->stat_codes_not.nelts > i) ? nots[i] : 0;
+
+            if (is_not) {
+                if (in) {
+                    ctx->result = NGX_ERROR;
+                    return ctx->result;
                 }
             } else {
-                has_positive = 1;
-                if (in_range) {
-                    matched_positive = 1;
+                has_pos = 1;
+                if (in) {
+                    matched_pos = 1;
                 }
             }
         }
 
-        if (matched_negative) {
-            ctx->result = NGX_ERROR;
-        } else if (has_positive) {
-            ctx->result = matched_positive ? NGX_OK : NGX_ERROR;
-        } else {
-            /* only negatives (or none) and none matched -> OK */
-            ctx->result = NGX_OK;
-        }
+        ctx->result = (!has_pos || matched_pos) ? NGX_OK : NGX_ERROR;
+        return ctx->result;
     }
-
-    return ctx->result;
 }
 
-/* pe_seen marks presence-requiring rules that matched a header line. */
 static ngx_int_t
 _reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name,
                                       ngx_str_t *value, ngx_uint_t *pe_seen)
 {
+    ngx_healthcheck_http_match_t *m;
+    ngx_str_t                    *rname, *rval;
+    ngx_regex_t                 **rval_re;
+    ngx_uint_t                   *rcmp;
+    ngx_uint_t                    i;
+
     ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
-                 "_reqmng_http_on_complete_check_header:: header name: \"%V\", header value: \"%V\"",
+                  "_reqmng_http_on_complete_check_header:: header name: \"%V\", header value: \"%V\"",
                   name, value);
 
-    if (!ctx->hc_http || !name || !value || !name->len) {
-        ctx->result = NGX_ERROR;
-        return ctx->result;
+    if (!ctx->hc_http || !ctx->hc_http->match) {
+        return NGX_OK;
     }
-    if (!ctx->hc_http->match) {
+    m = ctx->hc_http->match;
+    if (m->head_cmp.nelts == 0) {
         return NGX_OK;
     }
 
-    ngx_array_t *names   = &ctx->hc_http->match->head_names;
-    ngx_array_t *vals    = &ctx->hc_http->match->head_vals;
-    ngx_array_t *vals_re = &ctx->hc_http->match->head_vals_re;
-    ngx_array_t *cmps    = &ctx->hc_http->match->head_cmp;
+    rname = m->head_names.elts;
+    rval = m->head_vals.elts;
+    rval_re = m->head_vals_re.elts;
+    rcmp = m->head_cmp.elts;
 
-    for (ngx_uint_t in = 0; in < names->nelts; in++) {
-        ngx_str_t   *rname  = (ngx_str_t *)names->elts + in;
-        ngx_str_t   *val    = (ngx_str_t *)vals->elts + in;
-        ngx_regex_t *val_re = *((ngx_regex_t **)vals_re->elts + in);
-        ngx_uint_t  *cmp    = (ngx_uint_t *)cmps->elts + in;
-
-        /* only rules for this header name apply */
-        if (ngx_healthcheck_strcmp_str(name, rname) != 0) {
+    for (i = 0; i < m->head_cmp.nelts; i++) {
+        /* Header names are compared case-sensitively (H38). */
+        if (rname[i].len != name->len
+            || ngx_strncmp(rname[i].data, name->data, name->len) != 0)
+        {
             continue;
         }
 
-        /* PE/=/!=/~/!~ require the header; only NP succeeds if absent */
-        if (*cmp != NGX_HEALTHCHECK_CMP_NP && pe_seen) {
-            pe_seen[in] = 1;
+        if (rcmp[i] == NGX_HEALTHCHECK_CMP_PE
+            || rcmp[i] == NGX_HEALTHCHECK_CMP_EQ
+            || rcmp[i] == NGX_HEALTHCHECK_CMP_NE
+            || rcmp[i] == NGX_HEALTHCHECK_CMP_LK
+            || rcmp[i] == NGX_HEALTHCHECK_CMP_NL)
+        {
+            if (pe_seen) {
+                pe_seen[i] = 1;
+            }
         }
 
-        if (*cmp == NGX_HEALTHCHECK_CMP_PE) {
-            ctx->result = NGX_OK;
-
-        } else if (*cmp == NGX_HEALTHCHECK_CMP_NP) {
-            /* not present: header appeared -> fail */
+        if (rcmp[i] == NGX_HEALTHCHECK_CMP_NP) {
             ctx->result = NGX_ERROR;
             return ctx->result;
-
-        } else if (*cmp == NGX_HEALTHCHECK_CMP_EQ) {
-            ctx->result = ngx_healthcheck_strcmp_str(value, val) == 0
+        } else if (rcmp[i] == NGX_HEALTHCHECK_CMP_PE) {
+            ctx->result = NGX_OK;
+        } else if (rcmp[i] == NGX_HEALTHCHECK_CMP_EQ) {
+            ctx->result = (rval[i].len == value->len
+                           && ngx_strncmp(rval[i].data, value->data, value->len) == 0)
                           ? NGX_OK : NGX_ERROR;
-
-        } else if (*cmp == NGX_HEALTHCHECK_CMP_NE) {
-            ctx->result = ngx_healthcheck_strcmp_str(value, val) != 0
+        } else if (rcmp[i] == NGX_HEALTHCHECK_CMP_NE) {
+            ctx->result = (rval[i].len == value->len
+                           && ngx_strncmp(rval[i].data, value->data, value->len) == 0)
+                          ? NGX_ERROR : NGX_OK;
+        } else if (rcmp[i] == NGX_HEALTHCHECK_CMP_LK) {
+            ctx->result = (rval_re[i]
+                           && ngx_regex_exec(rval_re[i], value, NULL, 0) >= 0)
                           ? NGX_OK : NGX_ERROR;
-
-        } else if (*cmp == NGX_HEALTHCHECK_CMP_LK) {
-            if (val_re == NULL) {
-                ctx->result = NGX_ERROR;
-            } else {
-                ctx->result = ngx_regex_exec(val_re, value, NULL, 0) >= 0
-                              ? NGX_OK : NGX_ERROR;
-            }
-
-        } else if (*cmp == NGX_HEALTHCHECK_CMP_NL) {
-            if (val_re == NULL) {
-                ctx->result = NGX_ERROR;
-            } else {
-                ctx->result = ngx_regex_exec(val_re, value, NULL, 0)
-                              == NGX_REGEX_NO_MATCHED ? NGX_OK : NGX_ERROR;
-            }
+        } else if (rcmp[i] == NGX_HEALTHCHECK_CMP_NL) {
+            ctx->result = (rval_re[i]
+                           && ngx_regex_exec(rval_re[i], value, NULL, 0)
+                              == NGX_REGEX_NO_MATCHED)
+                          ? NGX_OK : NGX_ERROR;
         }
 
         if (ctx->result != NGX_OK) {
@@ -979,98 +1571,95 @@ _reqmng_http_on_complete_check_header(reqmng_ctx_t *ctx, ngx_str_t *name,
     return NGX_OK;
 }
 
-
-/* Fail if any presence-requiring header rule (PE/=/!=/~/!~) was never observed. */
 static ngx_int_t
 _reqmng_http_on_complete_check_headers_present(reqmng_ctx_t *ctx,
                                                ngx_uint_t *pe_seen)
 {
+    ngx_healthcheck_http_match_t *m;
+    ngx_str_t                    *rname;
+    ngx_uint_t                   *rcmp;
+    ngx_uint_t                    i;
+
     if (!ctx->hc_http || !ctx->hc_http->match || pe_seen == NULL) {
         return NGX_OK;
     }
+    m = ctx->hc_http->match;
+    rname = m->head_names.elts;
+    rcmp = m->head_cmp.elts;
 
-    ngx_array_t *cmps = &ctx->hc_http->match->head_cmp;
-    ngx_array_t *names = &ctx->hc_http->match->head_names;
-
-    for (ngx_uint_t in = 0; in < cmps->nelts; in++) {
-        ngx_uint_t *cmp = (ngx_uint_t *)cmps->elts + in;
-
-        if (*cmp != NGX_HEALTHCHECK_CMP_NP && pe_seen[in] == 0) {
-            ngx_str_t *rname = (ngx_str_t *)names->elts + in;
-            ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
-                          "_reqmng_http_on_complete_check_headers_present:: "
-                          "required header \"%V\" is missing", rname);
-            ctx->result = NGX_ERROR;
-            return NGX_ERROR;
+    for (i = 0; i < m->head_cmp.nelts; i++) {
+        if (rcmp[i] == NGX_HEALTHCHECK_CMP_PE
+            || rcmp[i] == NGX_HEALTHCHECK_CMP_EQ
+            || rcmp[i] == NGX_HEALTHCHECK_CMP_NE
+            || rcmp[i] == NGX_HEALTHCHECK_CMP_LK
+            || rcmp[i] == NGX_HEALTHCHECK_CMP_NL)
+        {
+            if (!pe_seen[i]) {
+                ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
+                              "_reqmng_http_on_complete_check_headers_present:: "
+                              "required header \"%V\" is missing", &rname[i]);
+                ctx->result = NGX_ERROR;
+                return NGX_ERROR;
+            }
         }
     }
-
     return NGX_OK;
 }
 
 static ngx_int_t
-_reqmng_http_on_complete_check_body(reqmng_ctx_t *ctx, ngx_str_t *body)
+_reqmng_http_on_complete_check_body(reqmng_ctx_t *ctx, ngx_str_t *b)
 {
-    ngx_log_debug(NGX_LOG_DEBUG_HTTP, ctx->log, 0, "_reqmng_http_on_complete_check_body:: \"%V\"", body);
+    ngx_healthcheck_http_match_t *m;
+    ngx_str_t                    *val;
+    ngx_regex_t                 **val_re;
+    ngx_uint_t                   *cmp;
+    ngx_uint_t                    i;
 
-    if (!ctx->hc_http) {
-        ctx->result = NGX_ERROR;
-        return ctx->result;
+    if (!ctx->hc_http || !ctx->hc_http->match) {
+        return NGX_OK;
     }
-
-    /* no match block, or match without body rules: body is irrelevant */
-    if (!ctx->hc_http->match || ctx->hc_http->match->body_vals.nelts == 0) {
+    m = ctx->hc_http->match;
+    if (m->body_cmp.nelts == 0) {
         return NGX_OK;
     }
 
-    {
-        ngx_array_t *vals    = &ctx->hc_http->match->body_vals;
-        ngx_array_t *vals_re = &ctx->hc_http->match->body_vals_re;
-        ngx_array_t *cmps    = &ctx->hc_http->match->body_cmp;
-        ngx_str_t    empty   = ngx_null_string;
-        ngx_str_t   *b       = (body && body->len) ? body : &empty;
+    val = m->body_vals.elts;
+    val_re = m->body_vals_re.elts;
+    cmp = m->body_cmp.elts;
 
-        for (ngx_uint_t in = 0; in < vals->nelts; in++) {
-            ngx_str_t   *val    = (ngx_str_t *)vals->elts + in;
-            ngx_regex_t *val_re = *((ngx_regex_t **)vals_re->elts + in);
-            ngx_uint_t  *cmp    = (ngx_uint_t *)cmps->elts + in;
-
-            if (*cmp == NGX_HEALTHCHECK_CMP_EQ) {
-                /* empty body cannot equal a non-empty expected value */
-                ctx->result = (b->len && ngx_healthcheck_strcmp_str(b, val) == 0)
+    for (i = 0; i < m->body_cmp.nelts; i++) {
+        if (*cmp == NGX_HEALTHCHECK_CMP_EQ) {
+            ctx->result = (b->len == val->len
+                           && ngx_memcmp(b->data, val->data, b->len) == 0)
+                          ? NGX_OK : NGX_ERROR;
+        } else if (*cmp == NGX_HEALTHCHECK_CMP_NE) {
+            ctx->result = (b->len == val->len
+                           && ngx_memcmp(b->data, val->data, b->len) == 0)
+                          ? NGX_ERROR : NGX_OK;
+        } else if (*cmp == NGX_HEALTHCHECK_CMP_LK) {
+            if (val_re[i] == NULL) {
+                ctx->result = NGX_ERROR;
+            } else {
+                ctx->result = ngx_regex_exec(val_re[i], b, NULL, 0) >= 0
                               ? NGX_OK : NGX_ERROR;
-
-            } else if (*cmp == NGX_HEALTHCHECK_CMP_NE) {
-                /* empty body is not equal to expected -> success */
-                ctx->result = (!b->len || ngx_healthcheck_strcmp_str(b, val) != 0)
-                              ? NGX_OK : NGX_ERROR;
-
-            } else if (*cmp == NGX_HEALTHCHECK_CMP_LK) {
-                if (val_re == NULL || !b->len) {
-                    ctx->result = NGX_ERROR;
-                } else {
-                    ctx->result = ngx_regex_exec(val_re, b, NULL, 0) >= 0
-                                  ? NGX_OK : NGX_ERROR;
-                }
-
-            } else if (*cmp == NGX_HEALTHCHECK_CMP_NL) {
-                /* empty body does not match pattern -> success */
-                if (val_re == NULL) {
-                    ctx->result = NGX_ERROR;
-                } else if (!b->len) {
-                    ctx->result = NGX_OK;
-                } else {
-                    ctx->result = ngx_regex_exec(val_re, b, NULL, 0)
-                                  == NGX_REGEX_NO_MATCHED ? NGX_OK : NGX_ERROR;
-                }
             }
-
-            if (ctx->result != NGX_OK) {
-                return ctx->result;
+        } else if (*cmp == NGX_HEALTHCHECK_CMP_NL) {
+            if (val_re[i] == NULL) {
+                ctx->result = NGX_ERROR;
+            } else if (!b->len) {
+                ctx->result = NGX_OK;
+            } else {
+                ctx->result = ngx_regex_exec(val_re[i], b, NULL, 0)
+                              == NGX_REGEX_NO_MATCHED ? NGX_OK : NGX_ERROR;
             }
         }
-    }
 
+        if (ctx->result != NGX_OK) {
+            return ctx->result;
+        }
+        val++;
+        cmp++;
+    }
     return NGX_OK;
 }
 
@@ -1082,13 +1671,11 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
     ngx_uint_t  nheaders = 0;
 
     if (ctx->result == NGX_OK) {
-        /* pe_seen tracks presence-requiring header rules that were observed */
         if (ctx->hc_http && ctx->hc_http->match
             && ctx->hc_http->match->head_cmp.nelts > 0)
         {
             nheaders = ctx->hc_http->match->head_cmp.nelts;
             pe_seen = ngx_pcalloc(ctx->pool, nheaders * sizeof(ngx_uint_t));
-            /* alloc fail: skip PE tracking for this probe */
         }
 
         ngx_uint_t iline = 0;
@@ -1127,7 +1714,6 @@ _reqmng_http_on_complete(reqmng_ctx_t *ctx)
                     break;
                 }
             } else {
-                /* empty line: end of headers, verify PE rules */
                 if (_reqmng_http_on_complete_check_headers_present(ctx, pe_seen) != NGX_OK) {
                     break;
                 }
@@ -1182,162 +1768,119 @@ _reqmng_grpc_read_varint(const u_char *p, const u_char *end, uint64_t *out)
     return NULL;
 }
 
-
 static ngx_int_t
 _reqmng_grpc_parse_serving(const u_char *msg, size_t msg_len, ngx_int_t *serving)
 {
     const u_char *p = msg;
     const u_char *end = msg + msg_len;
 
-    while (p < end) {
-        uint64_t    key, val, flen;
-        ngx_uint_t  field, wire;
+    *serving = -1;
 
-        p = _reqmng_grpc_read_varint(p, end, &key);
+    while (p < end) {
+        uint64_t tag, n;
+        u_char   wt;
+
+        p = _reqmng_grpc_read_varint(p, end, &tag);
         if (p == NULL) {
             return NGX_ERROR;
         }
-
-        field = (ngx_uint_t) (key >> 3);
-        wire  = (ngx_uint_t) (key & 0x7);
-
-        if (wire == 0) {
-            p = _reqmng_grpc_read_varint(p, end, &val);
+        wt = (u_char) (tag & 7);
+        if ((tag >> 3) == 1 && wt == 0) {
+            p = _reqmng_grpc_read_varint(p, end, &n);
             if (p == NULL) {
                 return NGX_ERROR;
             }
-            if (field == 1) {
-                *serving = (ngx_int_t) val;
-                return NGX_OK;
-            }
-
-        } else if (wire == 2) {
-            p = _reqmng_grpc_read_varint(p, end, &flen);
-            if (p == NULL || (size_t) (end - p) < flen) {
+            *serving = (ngx_int_t) n;
+            return NGX_OK;
+        }
+        if (wt == 0) {
+            p = _reqmng_grpc_read_varint(p, end, &n);
+            if (p == NULL) {
                 return NGX_ERROR;
             }
-            p += flen;
-
-        } else if (wire == 5) {
-            if ((size_t) (end - p) < 4) {
-                return NGX_ERROR;
-            }
-            p += 4;
-
-        } else if (wire == 1) {
-            if ((size_t) (end - p) < 8) {
+        } else if (wt == 1) {
+            if (p + 8 > end) {
                 return NGX_ERROR;
             }
             p += 8;
-
+        } else if (wt == 2) {
+            p = _reqmng_grpc_read_varint(p, end, &n);
+            if (p == NULL || p + n > end) {
+                return NGX_ERROR;
+            }
+            p += (size_t) n;
+        } else if (wt == 5) {
+            if (p + 4 > end) {
+                return NGX_ERROR;
+            }
+            p += 4;
         } else {
             return NGX_ERROR;
         }
     }
-
-    return NGX_ERROR;
+    return NGX_OK;
 }
 
-
-/* -1 not found, 1 = grpc-status 0, 0 = non-zero status */
 static ngx_int_t
-_reqmng_grpc_scan_trailers(const u_char *payload, size_t len)
+_reqmng_grpc_scan_trailers(const u_char *p, size_t len)
 {
     static const u_char key[] = "grpc-status";
-    const u_char       *found, *q, *end;
-    size_t              i, klen = sizeof(key) - 1;
-    ngx_int_t           code;
+    const u_char *end = p + len;
+    const u_char *q;
 
-    if (len < klen + 1) {
+    q = ngx_strlcasestrn((u_char *) p, (u_char *) end, (u_char *) key, sizeof(key) - 2);
+    if (q == NULL) {
         return -1;
     }
-
-    found = NULL;
-    for (i = 0; i + klen <= len; i++) {
-        if (ngx_memcmp(payload + i, key, klen) == 0) {
-            found = payload + i + klen;
-            break;
-        }
-    }
-    if (found == NULL) {
-        return -1;
-    }
-
-    end = payload + len;
-    q = found;
-    while (q < end && q < found + 6) {
-        if (*q >= '0' && *q <= '9') {
-            code = 0;
-            while (q < end && *q >= '0' && *q <= '9' && code < 1000) {
-                code = code * 10 + (*q - '0');
-                q++;
-            }
-            return (code == 0) ? 1 : 0;
-        }
+    q += sizeof(key) - 1;
+    while (q < end && (*q == ' ' || *q == ':' || *q == '"')) {
         q++;
     }
-
+    if (q < end && *q == '0') {
+        return 1;
+    }
+    if (q < end && *q >= '1' && *q <= '9') {
+        return 0;
+    }
     return -1;
 }
-
 
 static void
 _reqmng_grpc_on_complete(reqmng_ctx_t *ctx)
 {
-    size_t     len, off;
-    u_char    *buf;
-    ngx_int_t  serving, trailer_ok;
-    uint32_t   flen, sid;
-    u_char     ftype;
+    ngx_buf_t   *b = ctx->recv_data;
+    const u_char *buf;
+    size_t        len, off;
+    ngx_int_t     serving = -1;
+    ngx_int_t     trailer_ok = -1;
 
-    if (ctx->result != NGX_OK) {
-        ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
-                      "_reqmng_grpc_on_complete:: %V failed, result=%i",
-                      &ctx->conn_name, ctx->result);
-        _reqmng_on_complete(ctx);
-        return;
-    }
-
-    if (ctx->recv_data == NULL
-        || ctx->recv_data->last <= ctx->recv_data->pos)
-    {
+    if (ctx->result != NGX_OK || b == NULL || b->last <= b->pos) {
         ctx->result = NGX_ERROR;
         _reqmng_on_complete(ctx);
         return;
     }
 
-    buf = ctx->recv_data->pos;
-    len = (size_t) (ctx->recv_data->last - ctx->recv_data->pos);
+    buf = b->pos;
+    len = (size_t) (b->last - b->pos);
     off = 0;
-    serving = -1;
-    trailer_ok = -1;
-
-    if (len >= 24
-        && ngx_memcmp(buf, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0)
-    {
-        off = 24;
-    }
 
     while (off + 9 <= len) {
-        flen = ((uint32_t) buf[off] << 16)
-             | ((uint32_t) buf[off + 1] << 8)
-             |  (uint32_t) buf[off + 2];
-        ftype = buf[off + 3];
-        sid   = ((uint32_t) buf[off + 5] << 24)
-              | ((uint32_t) buf[off + 6] << 16)
-              | ((uint32_t) buf[off + 7] << 8)
-              |  (uint32_t) buf[off + 8];
-        sid &= 0x7fffffff;
+        uint32_t flen = ((uint32_t) buf[off] << 16)
+                      | ((uint32_t) buf[off + 1] << 8)
+                      |  (uint32_t) buf[off + 2];
+        u_char   ftype = buf[off + 3];
+        uint32_t sid = ((uint32_t) (buf[off + 5] & 0x7f) << 24)
+                     | ((uint32_t) buf[off + 6] << 16)
+                     | ((uint32_t) buf[off + 7] << 8)
+                     |  (uint32_t) buf[off + 8];
 
         off += 9;
-
-        if (flen > 16384 || off + flen > len) {
+        if (off + flen > len) {
             break;
         }
 
-        if (ftype == NGX_HC_H2_SETTINGS
+        if (ftype == NGX_HC_H2_SETTINGS || ftype == NGX_HC_H2_PING
             || ftype == NGX_HC_H2_WINDOW_UPDATE
-            || ftype == NGX_HC_H2_PING
             || ftype == NGX_HC_H2_GOAWAY)
         {
             off += flen;
@@ -1374,7 +1917,6 @@ _reqmng_grpc_on_complete(reqmng_ctx_t *ctx)
                   "_reqmng_grpc_on_complete:: serving=%i trailer_ok=%i from %V",
                   serving, trailer_ok, &ctx->conn_name);
 
-    /* UP only when status == SERVING; non-zero grpc-status trailer => DOWN */
     if (serving == NGX_HC_GRPC_SERVING && trailer_ok != 0) {
         ctx->result = NGX_OK;
     } else {
@@ -1396,11 +1938,6 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
 
     *reqmng = NULL;
 
-    /*
-     * Entire probe state (ctx + buffers + conn_name) lives in one temporary
-     * pool.  _req_finalize() destroys the pool and therefore the ctx itself -
-     * no leak into cycle->pool.
-     */
     pool = ngx_create_pool(REQ_DATA_INIT_SIZE * 2, request->cycle->log);
     if (pool == NULL) {
         ngx_log_error(NGX_LOG_ERR, request->cycle->log, 0,
@@ -1459,7 +1996,6 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
         goto failed;
     }
 
-    /* timeout= applies to connect, write and read (default 5s) */
     {
         ngx_msec_t  t = 5000;
 
@@ -1471,11 +2007,6 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
         ctx->tmout_conn = ctx->tmout_write = ctx->tmout_read = t;
     }
 
-    /*
-     * If health_check has an explicit port=N, override the peer address port
-     * used for the probe connection.  The SHM peer key still uses the
-     * upstream peer port; only the outbound check socket is redirected.
-     */
     {
         ngx_uint_t  port = NGX_CONF_UNSET_UINT;
 
@@ -1491,7 +2022,6 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
         }
     }
 
-    /* conn_name = "IP:port" (logging, some protocol fields) */
     len = ngx_sock_ntop((struct sockaddr *) &ctx->sockaddr, ctx->socklen,
                         buf, sizeof(buf), 1);
     if (len) {
@@ -1503,11 +2033,10 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
         ctx->conn_name.len = len;
     }
 
-    /* host = address without port (Host header, SNI, :authority preferred) */
     len = ngx_sock_ntop((struct sockaddr *) &ctx->sockaddr, ctx->socklen,
                         buf, sizeof(buf), 0);
     if (len) {
-        ctx->host.data = ngx_pcalloc(pool, len + 1); /* pass 0-term string to openssl */
+        ctx->host.data = ngx_pcalloc(pool, len + 1);
         if (ctx->host.data == NULL) {
             goto failed;
         }
@@ -1565,7 +2094,6 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
     }
 
     send_size = ctx->req_generator(ctx, NULL, 0);
-    /* send_size == 0 is valid for TCP connect-only and for match without send */
     if (send_size == 0) {
         ngx_healthcheck_stream_match_t *m;
         ngx_uint_t                      empty_ok = 0;
@@ -1576,7 +2104,7 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
         {
             empty_ok = 1;
         } else if (m && m->send.len == 0) {
-            empty_ok = 1;   /* UDP expect-first */
+            empty_ok = 1;
         }
         if (!empty_ok) {
             ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
@@ -1595,18 +2123,19 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
         ctx->send_data->last = ctx->send_data->pos
                              + ctx->req_generator(ctx, ctx->send_data->pos, send_size);
     } else {
-        /* empty buffer so _req_on_write sees size == 0 */
         ctx->send_data = ngx_create_temp_buf(pool, 1);
         if (ctx->send_data == NULL) {
             ngx_log_error(NGX_LOG_ERR, ctx->log, 0,
                           "ngx_healthcheck_reqmng_sent: can't create temporary buffer");
             goto failed;
         }
-        /* pos == last → size 0 */
+    }
+
+    if (_req_http_ka_enabled(ctx) && _req_ka_reuse(ctx) == NGX_OK) {
+        return NGX_OK;
     }
 
     if (_req_start(ctx) != NGX_OK) {
-        /* _req_start already finalized ctx on failure */
         *reqmng = NULL;
         return NGX_ERROR;
     }
@@ -1615,10 +2144,9 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
 
 failed:
     _req_finalize(ctx, NGX_ERROR);
-    *reqmng = NULL;   /* ctx was destroyed with the pool */
+    *reqmng = NULL;
     return NGX_ERROR;
 }
-
 
 void
 ngx_healthcheck_reqmng_cancel_all(ngx_uint_t *epoch_slot)
@@ -1626,22 +2154,21 @@ ngx_healthcheck_reqmng_cancel_all(ngx_uint_t *epoch_slot)
     ngx_queue_t    *q, *next;
     reqmng_ctx_t   *ctx;
 
-    if (!ngx_hc_active_probes_init) {
-        return;
-    }
+    if (ngx_hc_active_probes_init) {
+        for (q = ngx_queue_head(&ngx_hc_active_probes);
+             q != ngx_queue_sentinel(&ngx_hc_active_probes);
+             q = next)
+        {
+            next = ngx_queue_next(q);
+            ctx = ngx_queue_data(q, reqmng_ctx_t, link);
 
-    for (q = ngx_queue_head(&ngx_hc_active_probes);
-         q != ngx_queue_sentinel(&ngx_hc_active_probes);
-         q = next)
-    {
-        next = ngx_queue_next(q);
-        ctx = ngx_queue_data(q, reqmng_ctx_t, link);
+            if (epoch_slot && ctx->zone_epoch_slot != epoch_slot) {
+                continue;
+            }
 
-        if (epoch_slot && ctx->zone_epoch_slot != epoch_slot) {
-            continue;
+            _req_finalize(ctx, NGX_ERROR);
         }
-
-        _req_finalize(ctx, NGX_ERROR);
     }
-}
 
+    ngx_hc_ka_flush(epoch_slot);
+}

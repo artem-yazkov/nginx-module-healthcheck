@@ -219,6 +219,7 @@ _hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
                     "        -> interval:         %M              \n"
                     "        -> jitter:           %M              \n"
                     "        -> timeout:          %M              \n"
+                    "        -> keepalive_time:   %M              \n"
                     "        -> fails:            %ui             \n"
                     "        -> passes:           %ui             \n"
                     "        -> mandatory:        %ui             \n"
@@ -232,6 +233,7 @@ _hc_http_dbg_main(ngx_log_t *log, ngx_healthcheck_http_main_t *hmc)
                     hc->interval,
                     hc->jitter,
                     hc->timeout,
+                    hc->keepalive_time,
                     hc->fails,
                     hc->passes,
                     hc->mandatory,
@@ -657,12 +659,13 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         .type       = NGX_HEALTHCHECK_PROTO_UNSET,
         .interval   = 5000,
         .jitter     = 0,
-        .timeout    = 5000,
-        .fails      = 1,
-        .passes     = 1,
-        .uri        = ngx_string("/"),
-        .mandatory  = 0,
-        .port       = NGX_CONF_UNSET_UINT,
+        .timeout         = 5000,
+        .keepalive_time  = 0,
+        .fails           = 1,
+        .passes          = 1,
+        .uri             = ngx_string("/"),
+        .mandatory       = 0,
+        .port            = NGX_CONF_UNSET_UINT,
 
         .cf_file    = &cf->conf_file->file.name,
         .cf_line    =  cf->conf_file->line,
@@ -711,6 +714,13 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
                 || hc->timeout == 0)
             {
                 return "incorrect value for \"timeout\" argument";
+            }
+        } else if (!ngx_strcmp_ntchar(&key, "keepalive_time")) {
+            if (!val.len
+                || (hc->keepalive_time = ngx_parse_time(&val, 0)) == (ngx_msec_t) NGX_ERROR
+                || hc->keepalive_time == 0)
+            {
+                return "incorrect value for \"keepalive_time\" argument";
             }
         } else if (!ngx_strcmp_ntchar(&key, "fails")) {
             if (!val.len
@@ -768,6 +778,13 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     if (hc->type == NGX_HEALTHCHECK_PROTO_UNSET) {
         return "\"type\" argument is mandatory and should be http/https/grpc/grpcs on HTTP context";
+    }
+
+    if (hc->keepalive_time
+        && hc->type != NGX_HEALTHCHECK_PROTO_HTTP
+        && hc->type != NGX_HEALTHCHECK_PROTO_HTTPS)
+    {
+        return "\"keepalive_time\" is supported only for type=http or type=https";
     }
 
     return NGX_CONF_OK;
@@ -1602,6 +1619,8 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
             {
                 return "incorrect value for \"timeout\" argument";
             }
+        } else if (!ngx_strcmp_ntchar(&key, "keepalive_time")) {
+            return "\"keepalive_time\" is not supported in stream health_check";
         } else if (!ngx_strcmp_ntchar(&key, "fails")) {
             if (!val.len
                 || (hc->fails = ngx_atoi(val.data, val.len)) == (ngx_uint_t) NGX_ERROR

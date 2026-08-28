@@ -56,6 +56,7 @@ typedef struct ngx_healthcheck_http_hc_s {
     ngx_msec_t    interval;
     ngx_msec_t    jitter;
     ngx_msec_t    timeout;
+    ngx_msec_t    keepalive_time; /* 0 = off; HTTP/HTTPS only */
     ngx_uint_t    fails;
     ngx_uint_t    passes;
     ngx_uint_t    mandatory;
