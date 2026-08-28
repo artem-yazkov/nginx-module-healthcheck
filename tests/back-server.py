@@ -47,6 +47,8 @@ class TCPProtocol:
         self.request_complete = False
         self.http_request = None
         self.send_on_accept = False
+        self.persist = False
+        self.requests_on_conn = 0
 
     def queue_banner(self):
         """Unsolicited response after accept (TCP expect-first health checks)."""
@@ -106,6 +108,19 @@ class TCPProtocol:
     def do_handshake(self):
         self.handshake_done = True
         return True
+
+    def _connection_mode(self):
+        cfg = PORT_CONFIGS.get(self.server_port) or {}
+        mode = str(cfg.get("connection") or "close").lower()
+        return "keep-alive" if mode in ("keep-alive", "keepalive") else "close"
+
+    def _close_after_requests(self):
+        cfg = PORT_CONFIGS.get(self.server_port) or {}
+        try:
+            n = int(cfg.get("close_after_requests") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        return n if n > 0 else 0
 
     def feed_data(self, data):
         if not self.handshake_done:
@@ -234,6 +249,11 @@ class TLSProtocol(TCPProtocol):
     def do_handshake(self):
         try:
             self.sock.do_handshake()
+            if not self.handshake_done:
+                try:
+                    bump_handshake_count(self.server_port)
+                except NameError:
+                    pass
             self.handshake_done = True
             return True
         except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
@@ -309,7 +329,6 @@ class HTTPProtocol(TCPProtocol):
         if len(self.read_buffer) - body_start < content_length:
             return
         self.request_ready = True
-        self.request_complete = True
         self.http_request.body = self.read_buffer[body_start:body_start + content_length].decode(
             "utf-8", errors="replace"
         )
@@ -318,6 +337,10 @@ class HTTPProtocol(TCPProtocol):
             bump_request_count(port)
         except NameError:
             pass
+        consumed = body_start + content_length
+        leftover = self.read_buffer[consumed:]
+        self.read_buffer = leftover
+        self.requests_on_conn = int(getattr(self, "requests_on_conn", 0)) + 1
         path = self.http_request.path if self.http_request else "/"
         route = self.routes.get(path) if self.routes else None
         if isinstance(route, dict):
@@ -334,15 +357,39 @@ class HTTPProtocol(TCPProtocol):
         self.response_code = code if code is not None else 200
         self._build_http_response(body, headers)
         self.response_code = saved_code
+        client_conn = ""
+        if self.http_request and self.http_request.headers:
+            client_conn = (self.http_request.headers.get("connection") or "").lower()
+        sent_conn = ""
+        for hk, hv in (getattr(self, "response_headers_sent", None) or {}).items():
+            if str(hk).lower() == "connection":
+                sent_conn = str(hv).lower()
+                break
+        limit = self._close_after_requests()
+        want_ka = (
+            self._connection_mode() == "keep-alive"
+            and "close" not in client_conn
+            and "close" not in sent_conn
+            and (limit == 0 or self.requests_on_conn < limit)
+        )
+        if want_ka:
+            self.persist = True
+            self.request_complete = True
+            self.request_ready = False
+            self.http_request = None
+        else:
+            self.persist = False
+            self.request_complete = True
 
     def _build_http_response(self, body, headers_dict):
         status_line = f"HTTP/1.1 {self.response_code} OK\r\n"
         default_headers = {
             "Content-Type": "text/plain; charset=utf-8",
             "Content-Length": str(len(body)),
-            "Connection": "close",
+            "Connection": "keep-alive" if self._connection_mode() == "keep-alive" else "close",
         }
         final_headers = {**default_headers, **headers_dict}
+        self.response_headers_sent = final_headers
         headers_str = "".join(f"{k}: {v}\r\n" for k, v in final_headers.items())
         response = status_line + headers_str + "\r\n" + body
         self.write_buffer = response.encode("utf-8")
@@ -837,6 +884,10 @@ def create_tcp_listener(host, port, protocol, response_body, response_code,
         "serving_status": serving_status,
         "routes": routes or {},
         "request_count": 0,
+        "accept_count": 0,
+        "handshake_count": 0,
+        "connection": "close",
+        "close_after_requests": 0,
         "send_on_accept": bool(send_on_accept),
     }
     return sock, config
@@ -852,6 +903,10 @@ def create_udp_server(host, port, response_body):
         "response_body": response_body,
         "server_port": port,
         "request_count": 0,
+        "accept_count": 0,
+        "handshake_count": 0,
+        "connection": "close",
+        "close_after_requests": 0,
     }
     return sock, config
 
@@ -859,10 +914,19 @@ def create_udp_server(host, port, response_body):
 # Maps server_port -> listener config dict used on each accept.
 PORT_CONFIGS = {}
 
-def bump_request_count(port):
+def bump_port_counter(port, key):
     cfg = PORT_CONFIGS.get(port)
     if cfg is not None:
-        cfg["request_count"] = int(cfg.get("request_count") or 0) + 1
+        cfg[key] = int(cfg.get(key) or 0) + 1
+
+def bump_request_count(port):
+    bump_port_counter(port, "request_count")
+
+def bump_accept_count(port):
+    bump_port_counter(port, "accept_count")
+
+def bump_handshake_count(port):
+    bump_port_counter(port, "handshake_count")
 
 
 CONTROL_HOST = "127.0.0.1"
@@ -878,7 +942,7 @@ class _ControlHandler(BaseHTTPRequestHandler):
       Only provided fields are updated.
 
     GET /get?port=18401
-      Returns current state for the port.
+      Returns current state for the port (including accept/handshake/request counts).
     """
 
     def log_message(self, fmt, *args):
@@ -920,6 +984,10 @@ class _ControlHandler(BaseHTTPRequestHandler):
             "serving_status": cfg.get("serving_status"),
             "routes": cfg.get("routes") or {},
             "request_count": int(cfg.get("request_count") or 0),
+            "accept_count": int(cfg.get("accept_count") or 0),
+            "handshake_count": int(cfg.get("handshake_count") or 0),
+            "connection": cfg.get("connection") or "close",
+            "close_after_requests": int(cfg.get("close_after_requests") or 0),
         })
 
     def do_POST(self):
@@ -946,11 +1014,14 @@ class _ControlHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "unknown port", "port": port})
             return
         for key in ("response_code", "response_body", "response_headers",
-                    "serving_status", "routes", "request_count"):
+                    "serving_status", "routes", "request_count",
+                    "accept_count", "handshake_count",
+                    "connection", "close_after_requests"):
             if key in body:
                 cfg[key] = body[key]
         print(f"[control] port {port} updated: code={cfg.get('response_code')} "
-              f"serving_status={cfg.get('serving_status')}")
+              f"serving_status={cfg.get('serving_status')} "
+              f"connection={cfg.get('connection')}")
         self._send_json(200, {
             "ok": True,
             "port": port,
@@ -960,6 +1031,10 @@ class _ControlHandler(BaseHTTPRequestHandler):
             "serving_status": cfg.get("serving_status"),
             "routes": cfg.get("routes") or {},
             "request_count": int(cfg.get("request_count") or 0),
+            "accept_count": int(cfg.get("accept_count") or 0),
+            "handshake_count": int(cfg.get("handshake_count") or 0),
+            "connection": cfg.get("connection") or "close",
+            "close_after_requests": int(cfg.get("close_after_requests") or 0),
         })
 
 
@@ -998,6 +1073,8 @@ def run_server(config):
             serving_status = svc.get("serving_status", 1)
             routes = svc.get("routes") or {}
             send_on_accept = bool(svc.get("send_on_accept", False))
+            connection = svc.get("connection", "close")
+            close_after_requests = int(svc.get("close_after_requests") or 0)
 
             for port in ports:
                 if port in used_ports_per_ip[ip]:
@@ -1032,6 +1109,8 @@ def run_server(config):
                         response_code, response_headers, ssl_context,
                         serving_status=serving_status, routes=routes,
                         send_on_accept=send_on_accept)
+                    sock_config["connection"] = connection
+                    sock_config["close_after_requests"] = close_after_requests
                     PORT_CONFIGS[port] = sock_config
                     sel.register(sock, selectors.EVENT_READ, data=sock_config)
                     listeners.append(sock)
@@ -1079,6 +1158,10 @@ def run_server(config):
                 if is_listener and data["type"] == "listener" and (mask & selectors.EVENT_READ):
                     client_sock, client_addr = sock.accept()
                     client_sock.setblocking(False)
+                    try:
+                        bump_accept_count(data["server_port"])
+                    except NameError:
+                        pass
 
                     # Wrap with SSL if needed
                     if data["protocol"] in ("https", "tls", "grpcs"):
@@ -1163,8 +1246,15 @@ def run_server(config):
                         state.write_buffer = state.write_buffer[sent:]
                         if not state.write_buffer:
                             if state.request_complete:
-                                # defer_close (grpc/grpcs): wait for client EOF
-                                if getattr(state, "defer_close", False):
+                                if getattr(state, "persist", False):
+                                    state.request_complete = False
+                                    state.request_ready = False
+                                    sel.modify(state.sock, selectors.EVENT_READ, data=state)
+                                    if getattr(state, "read_buffer", b""):
+                                        state.feed_data(b"")
+                                        if state.write_buffer:
+                                            sel.modify(state.sock, selectors.EVENT_WRITE, data=state)
+                                elif getattr(state, "defer_close", False):
                                     sel.modify(state.sock, selectors.EVENT_READ, data=state)
                                 else:
                                     state.close_connection()

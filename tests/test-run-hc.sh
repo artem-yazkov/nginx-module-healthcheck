@@ -398,15 +398,22 @@ peer_report_field() {
 
 backend_get_count() {
     local port="$1"
+    backend_get_counter "$port" request_count
+}
+
+backend_get_counter() {
+    local port="$1"
+    local field="${2:-request_count}"
     local json
     json=$(curl -s --max-time 2 "$CONTROL_URL/get?port=$port" 2>/dev/null || echo '{}')
-    echo "$json" | grep -oE '"request_count":[[:space:]]*[0-9]+' | head -1 | grep -oE '[0-9]+$' || echo "0"
+    echo "$json" | grep -oE "\"${field}\":[[:space:]]*[0-9]+" | head -1 | grep -oE '[0-9]+$' || echo "0"
 }
 
 backend_reset_count() {
     local port="$1"
     curl -s -S --max-time 2 -X POST -H "Content-Type: application/json" \
-        -d "{\"port\":$port,\"request_count\":0}" "$CONTROL_URL/set" >/dev/null || true
+        -d "{\"port\":$port,\"request_count\":0,\"accept_count\":0,\"handshake_count\":0}" \
+        "$CONTROL_URL/set" >/dev/null || true
 }
 
 # ---------------------------------------------------------------------------
@@ -842,6 +849,66 @@ http_expect_up "H29 HTTPS status 200" "/h29" "H29-HTTPS-STATUS-200"
 http_expect_up "H30 HTTPS header =" "/h30" "H30-HTTPS-HEADER-EQ-OK"
 
 check_nginx_alive "HTTP scenarios"
+
+echo ""
+echo "--- keepalive_time scenarios ---"
+
+http_expect_up "K01 no keepalive client" "/k01" "K01-NO-KA"
+http_expect_up "K03 HTTP keepalive client" "/k03" "K03-HTTP-KA"
+http_expect_up "K04 HTTPS keepalive client" "/k04" "K04-HTTPS-KA"
+http_expect_up "K05 server close client" "/k05" "K05-SRV-CLOSE"
+
+backend_reset_count 18601
+backend_reset_count 18603
+backend_reset_count 18604
+backend_reset_count 18605
+sleep 4
+k01_req=$(backend_get_counter 18601 request_count)
+k01_acc=$(backend_get_counter 18601 accept_count)
+k03_req=$(backend_get_counter 18603 request_count)
+k03_acc=$(backend_get_counter 18603 accept_count)
+k04_req=$(backend_get_counter 18604 request_count)
+k04_hs=$(backend_get_counter 18604 handshake_count)
+k04_acc=$(backend_get_counter 18604 accept_count)
+k05_req=$(backend_get_counter 18605 request_count)
+k05_acc=$(backend_get_counter 18605 accept_count)
+
+if [[ "$k01_req" =~ ^[0-9]+$ && "$k01_acc" =~ ^[0-9]+$ \
+      && "$k01_req" -ge 3 && "$k01_acc" -ge 3 \
+      && "$k01_acc" -ge $((k01_req - 1)) ]]; then
+    log_ok "K01 no keepalive_time (accept=$k01_acc request=$k01_req)"
+else
+    log_fail "K01 expected accept≈request>=3, got accept=$k01_acc request=$k01_req"
+fi
+
+if [[ "$k03_req" =~ ^[0-9]+$ && "$k03_acc" =~ ^[0-9]+$ \
+      && "$k03_req" -ge 3 && "$k03_acc" -le 2 && "$k03_acc" -lt "$k03_req" ]]; then
+    log_ok "K03 HTTP reuse (accept=$k03_acc request=$k03_req)"
+else
+    log_fail "K03 expected accept<=2 < request>=3, got accept=$k03_acc request=$k03_req"
+fi
+
+if [[ "$k04_req" =~ ^[0-9]+$ && "$k04_hs" =~ ^[0-9]+$ \
+      && "$k04_req" -ge 3 && "$k04_hs" -le 2 && "$k04_hs" -lt "$k04_req" ]]; then
+    log_ok "K04 HTTPS reuse (handshake=$k04_hs accept=$k04_acc request=$k04_req)"
+else
+    log_fail "K04 expected handshake<=2 < request>=3, got handshake=$k04_hs accept=$k04_acc request=$k04_req"
+fi
+
+if [[ "$k05_req" =~ ^[0-9]+$ && "$k05_acc" =~ ^[0-9]+$ \
+      && "$k05_req" -ge 3 && "$k05_acc" -ge 3 \
+      && "$k05_acc" -ge $((k05_req - 1)) ]]; then
+    log_ok "K05 backend Connection: close (accept=$k05_acc request=$k05_req)"
+else
+    log_fail "K05 expected accept≈request>=3, got accept=$k05_acc request=$k05_req"
+fi
+
+peer_expect_up "K01 peer UP" 18601
+peer_expect_up "K03 peer UP" 18603
+peer_expect_up "K04 peer UP" 18604
+peer_expect_up "K05 peer UP" 18605
+
+check_nginx_alive "keepalive_time scenarios"
 
 echo ""
 echo "--- gRPC scenarios (peer state via /hc-report) ---"
