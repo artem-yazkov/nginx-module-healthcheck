@@ -32,33 +32,39 @@ ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
             continue;   /* do not abort the whole walk */
         }
 
-        /* prefer configured params from the first HC of this upstream */
-        ref.interval   = 5000;
-        ref.jitter     = 0;
-        ref.fails      = 1;
-        ref.passes     = 1;
-        ref.mandatory  = 0;
         hcs = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, usc);
-        if (hcs && hcs->nelts > 0) {
-            ngx_healthcheck_http_hc_t *hc0 =
-                ((ngx_healthcheck_http_hc_t **) hcs->elts)[0];
-            if (hc0) {
-                if (hc0->interval) {
-                    ref.interval = hc0->interval;
-                }
-                ref.jitter = hc0->jitter;
-                if (hc0->fails) {
-                    ref.fails = hc0->fails;
-                }
-                if (hc0->passes) {
-                    ref.passes = hc0->passes;
-                }
-                ref.mandatory = hc0->mandatory;
-            }
+        if (hcs == NULL || hcs->nelts == 0) {
+            continue;
         }
 
         ref.name     = &usc->host;
         ref.upstream = usc;
+
+        for (ngx_uint_t ihc = 0; ihc < hcs->nelts; ihc++) {
+            ngx_healthcheck_http_hc_t *hc =
+                ((ngx_healthcheck_http_hc_t **) hcs->elts)[ihc];
+
+            ref.interval  = 5000;
+            ref.jitter    = 0;
+            ref.fails     = 1;
+            ref.passes    = 1;
+            ref.mandatory = 0;
+            ref.hc_id     = ihc;
+
+            if (hc) {
+                if (hc->interval) {
+                    ref.interval = hc->interval;
+                }
+                ref.jitter = hc->jitter;
+                if (hc->fails) {
+                    ref.fails = hc->fails;
+                }
+                if (hc->passes) {
+                    ref.passes = hc->passes;
+                }
+                ref.mandatory = hc->mandatory;
+                ref.hc_id = hc->hc_id;
+            }
 
         /* Primary and backup are separate rr_peers_t with separate rwlocks. */
 #if (NGX_HTTP_UPSTREAM_ZONE)
@@ -94,6 +100,7 @@ ngx_http_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
             }
 #endif
         }
+        } /* ihc */
     }
 }
 
@@ -150,15 +157,31 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
         return;
     }
 
-    hc = ((ngx_healthcheck_http_hc_t **) healthchecks->elts)[0];
+    hc = NULL;
+    {
+        ngx_uint_t  i;
+
+        for (i = 0; i < healthchecks->nelts; i++) {
+            ngx_healthcheck_http_hc_t *cand =
+                ((ngx_healthcheck_http_hc_t **) healthchecks->elts)[i];
+
+            if (cand && cand->hc_id == value->hc_id) {
+                hc = cand;
+                break;
+            }
+        }
+    }
     if (hc == NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "http on_healthcheck: no HC id=%ui for upstream \"%V\"",
+                      value->hc_id, uname);
         ngx_hc_check_finished(ctx, pool, value, 0);
         return;
     }
 
     ngx_log_debug(NGX_LOG_DEBUG_HTTP, ngx_cycle->log, 0,
-                  "http on_healthcheck: \"%*s\", upstream: \"%V\" (hcs=%ui)",
-                  len, buf, uname, healthchecks->nelts);
+                  "http on_healthcheck: \"%*s\", upstream: \"%V\" (hcs=%ui hc=%ui)",
+                  len, buf, uname, healthchecks->nelts, value->hc_id);
 
     {
         ngx_healthcheck_reqmng_request_t request = {
@@ -505,33 +528,39 @@ ngx_stream_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
             continue;   /* do not abort the whole walk */
         }
 
-        /* prefer configured params from the first HC of this upstream */
-        ref.interval   = 5000;
-        ref.jitter     = 0;
-        ref.fails      = 1;
-        ref.passes     = 1;
-        ref.mandatory  = 0;
         hcs = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs, usc);
-        if (hcs && hcs->nelts > 0) {
-            ngx_healthcheck_stream_hc_t *hc0 =
-                ((ngx_healthcheck_stream_hc_t **) hcs->elts)[0];
-            if (hc0) {
-                if (hc0->interval) {
-                    ref.interval = hc0->interval;
-                }
-                ref.jitter = hc0->jitter;
-                if (hc0->fails) {
-                    ref.fails = hc0->fails;
-                }
-                if (hc0->passes) {
-                    ref.passes = hc0->passes;
-                }
-                ref.mandatory = hc0->mandatory;
-            }
+        if (hcs == NULL || hcs->nelts == 0) {
+            continue;
         }
 
         ref.name     = &usc->host;
         ref.upstream = usc;
+
+        for (ngx_uint_t ihc = 0; ihc < hcs->nelts; ihc++) {
+            ngx_healthcheck_stream_hc_t *hc =
+                ((ngx_healthcheck_stream_hc_t **) hcs->elts)[ihc];
+
+            ref.interval  = 5000;
+            ref.jitter    = 0;
+            ref.fails     = 1;
+            ref.passes    = 1;
+            ref.mandatory = 0;
+            ref.hc_id     = ihc;
+
+            if (hc) {
+                if (hc->interval) {
+                    ref.interval = hc->interval;
+                }
+                ref.jitter = hc->jitter;
+                if (hc->fails) {
+                    ref.fails = hc->fails;
+                }
+                if (hc->passes) {
+                    ref.passes = hc->passes;
+                }
+                ref.mandatory = hc->mandatory;
+                ref.hc_id = hc->hc_id;
+            }
 
         /* Primary and backup are separate rr_peers_t with separate rwlocks. */
 #if (NGX_STREAM_UPSTREAM_ZONE)
@@ -567,6 +596,7 @@ ngx_stream_shm_on_walk(void *walk_ctx, ngx_hc_peer_cb_pt cb, void *cb_data)
             }
 #endif
         }
+        } /* ihc */
     }
 }
 
@@ -621,15 +651,31 @@ ngx_stream_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
         return;
     }
 
-    hc = ((ngx_healthcheck_stream_hc_t **) healthchecks->elts)[0];
+    hc = NULL;
+    {
+        ngx_uint_t  i;
+
+        for (i = 0; i < healthchecks->nelts; i++) {
+            ngx_healthcheck_stream_hc_t *cand =
+                ((ngx_healthcheck_stream_hc_t **) healthchecks->elts)[i];
+
+            if (cand && cand->hc_id == value->hc_id) {
+                hc = cand;
+                break;
+            }
+        }
+    }
     if (hc == NULL) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "stream on_healthcheck: no HC id=%ui for upstream \"%V\"",
+                      value->hc_id, uname);
         ngx_hc_check_finished(ctx, pool, value, 0);
         return;
     }
 
     ngx_log_debug(NGX_LOG_DEBUG_STREAM, ngx_cycle->log, 0,
-                  "stream on_healthcheck: \"%*s\", upstream: \"%V\" (hcs=%ui)",
-                  len, buf, uname, healthchecks->nelts);
+                  "stream on_healthcheck: \"%*s\", upstream: \"%V\" (hcs=%ui hc=%ui)",
+                  len, buf, uname, healthchecks->nelts, value->hc_id);
 
     {
         ngx_healthcheck_reqmng_request_t request = {

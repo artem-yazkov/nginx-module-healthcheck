@@ -71,6 +71,7 @@ typedef struct ngx_hc_ka_conn_s {
     struct sockaddr_storage  sa;
     socklen_t                socklen;
     ngx_str_t                host;
+    ngx_uint_t               hc_id;
     unsigned                 ssl:1;
     ngx_msec_t               born;
     ngx_msec_t               keepalive_time;
@@ -254,6 +255,7 @@ _req_ka_park(reqmng_ctx_t *ctx)
     ka->socklen = ctx->socklen;
     ngx_memcpy(&ka->sa, &ctx->sockaddr, ctx->socklen);
     ka->ssl = ctx->ssl ? 1 : 0;
+    ka->hc_id = ctx->hc_http->hc_id;
     ka->born = ctx->ka_born;
     ka->keepalive_time = ctx->hc_http->keepalive_time;
     ka->zone_epoch = ctx->zone_epoch;
@@ -345,7 +347,8 @@ ngx_hc_ka_take(reqmng_ctx_t *ctx)
 
         if (ka->socklen != ctx->socklen
             || ngx_memcmp(&ka->sa, &ctx->sockaddr, ctx->socklen) != 0
-            || ka->ssl != want_ssl)
+            || ka->ssl != want_ssl
+            || ka->hc_id != ctx->hc_http->hc_id)
         {
             continue;
         }

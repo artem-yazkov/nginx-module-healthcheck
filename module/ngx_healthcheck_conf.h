@@ -72,6 +72,7 @@ typedef struct ngx_healthcheck_http_hc_s {
     ngx_healthcheck_http_match_t *match;
     ngx_http_upstream_srv_conf_t *upstream;
     ngx_http_core_loc_conf_t     *clc;
+    ngx_uint_t                    hc_id;  /* index among HCs of this upstream */
 } ngx_healthcheck_http_hc_t;
 
 typedef struct ngx_healthcheck_http_loc_s {
@@ -123,6 +124,7 @@ typedef struct ngx_healthcheck_stream_match_s {
 } ngx_healthcheck_stream_match_t;
 
 typedef struct ngx_healthcheck_stream_hc_s {
+    ngx_uint_t    hc_id;      /* per-upstream index of this directive */
     ngx_uint_t    type;
     ngx_msec_t    interval;
     ngx_msec_t    jitter;

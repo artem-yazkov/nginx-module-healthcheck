@@ -263,41 +263,44 @@ _hc_http_add_peer(
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
         ngx_slab_pool_t  *pool = (ngx_slab_pool_t *) hmc->shm->shm.addr;
 
-        ngx_hc_peer_ref_t ref = {
-            .name      = &us->host,
-            .sockaddr  = peer->sockaddr,
-            .socklen   = peer->socklen,
-            .upstream  = us,
-            .interval  = 5000,
-            .jitter    = 0,
-            .fails     = 1,
-            .passes    = 1,
-            .mandatory = 0
-        };
+        ngx_uint_t  ihc;
 
-        if (hcs->nelts > 0) {
-            ngx_healthcheck_http_hc_t *hc0 =
-                ((ngx_healthcheck_http_hc_t **) hcs->elts)[0];
-            if (hc0) {
-                if (hc0->interval) {
-                    ref.interval = hc0->interval;
+        for (ihc = 0; ihc < hcs->nelts; ihc++) {
+            ngx_healthcheck_http_hc_t *hc =
+                ((ngx_healthcheck_http_hc_t **) hcs->elts)[ihc];
+            ngx_hc_peer_ref_t ref = {
+                .name      = &us->host,
+                .sockaddr  = peer->sockaddr,
+                .socklen   = peer->socklen,
+                .upstream  = us,
+                .interval  = 5000,
+                .jitter    = 0,
+                .fails     = 1,
+                .passes    = 1,
+                .mandatory = 0,
+                .hc_id     = hc ? hc->hc_id : ihc
+            };
+
+            if (hc) {
+                if (hc->interval) {
+                    ref.interval = hc->interval;
                 }
-                ref.jitter = hc0->jitter;
-                if (hc0->fails) {
-                    ref.fails = hc0->fails;
+                ref.jitter = hc->jitter;
+                if (hc->fails) {
+                    ref.fails = hc->fails;
                 }
-                if (hc0->passes) {
-                    ref.passes = hc0->passes;
+                if (hc->passes) {
+                    ref.passes = hc->passes;
                 }
-                ref.mandatory = hc0->mandatory;
+                ref.mandatory = hc->mandatory;
+                ref.hc_id = hc->hc_id;
             }
-        }
 
-        /* add_peer takes a strong ref; we only need the side-effect of
-         * registration / generation refresh, so release immediately. */
-        hc_peer = ngx_hc_add_peer(ctx, pool, &ref);
-        if (hc_peer) {
-            ngx_hc_peer_release(ctx, hc_peer);
+            /* add_peer takes a strong ref; release after registration. */
+            hc_peer = ngx_hc_add_peer(ctx, pool, &ref);
+            if (hc_peer) {
+                ngx_hc_peer_release(ctx, hc_peer);
+            }
         }
     }
 }
@@ -311,25 +314,18 @@ _hc_http_is_peer_down(
 
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
-        ngx_hc_peer_t    *hc_peer = NULL;
+        ngx_uint_t        found = 0;
 
-        /* Primary lookup by name+sockaddr (insert key). */
         if (peers->name) {
-            hc_peer = ngx_hc_lookup(ctx, peers->name,
-                                    (struct sockaddr *) peer->sockaddr,
-                                    peer->socklen);
+            down = ngx_hc_peer_any_down(ctx, peers->name,
+                                        (struct sockaddr *) peer->sockaddr,
+                                        peer->socklen, &found);
         }
 
-        /* Fallback by sockaddr only if name mismatches the insert-time key. */
-        if (hc_peer == NULL) {
-            hc_peer = ngx_hc_lookup_by_sockaddr(ctx,
-                                    (struct sockaddr *) peer->sockaddr,
-                                    peer->socklen);
-        }
-
-        if (hc_peer) {
-            down = hc_peer->down ? 1 : 0;
-            ngx_hc_peer_release(ctx, hc_peer);
+        if (found == 0) {
+            down = ngx_hc_peer_any_down_by_sockaddr(ctx,
+                                        (struct sockaddr *) peer->sockaddr,
+                                        peer->socklen, &found);
         }
     }
     return down;
@@ -339,6 +335,65 @@ _hc_http_is_peer_down(
 /*
  *  HTTP context handlers
  */
+
+/*
+ * Resolve a compiled-in (or other loaded) HTTP module by name.
+ * Dynamic HC must not take an undefined reference to ngx_http_grpc_module:
+ * the main binary may be built --without-http_grpc_module.
+ */
+static ngx_module_t *
+_hc_http_find_module(ngx_cycle_t *cycle, const char *name)
+{
+    ngx_uint_t  i;
+    size_t      nlen;
+
+    if (cycle == NULL || cycle->modules == NULL || name == NULL) {
+        return NULL;
+    }
+
+    nlen = ngx_strlen(name);
+
+    for (i = 0; cycle->modules[i]; i++) {
+        ngx_module_t *m = cycle->modules[i];
+
+        if (m->type != NGX_HTTP_MODULE || m->name == NULL) {
+            continue;
+        }
+        /* ngx_module_t.name is char *, not ngx_str_t * */
+        if (ngx_strlen(m->name) == nlen
+            && ngx_strncmp(m->name, name, nlen) == 0)
+        {
+            return m;
+        }
+    }
+
+    return NULL;
+}
+
+static ngx_http_upstream_conf_t *
+_hc_http_loc_upstream_conf(ngx_conf_t *cf, ngx_http_core_loc_conf_t *clc)
+{
+    ngx_http_upstream_conf_t *uc;
+    ngx_module_t             *grpc;
+
+    uc = (ngx_http_upstream_conf_t *)
+         clc->loc_conf[ngx_http_proxy_module.ctx_index];
+    if (uc && uc->upstream && (uc->upstream->flags & NGX_HTTP_UPSTREAM_CREATE)) {
+        return uc;
+    }
+
+    grpc = _hc_http_find_module(cf->cycle, "ngx_http_grpc_module");
+    if (grpc) {
+        uc = (ngx_http_upstream_conf_t *) clc->loc_conf[grpc->ctx_index];
+        if (uc && uc->upstream
+            && (uc->upstream->flags & NGX_HTTP_UPSTREAM_CREATE))
+        {
+            return uc;
+        }
+    }
+
+    return NULL;
+}
 
 static ngx_int_t
 _hc_http_postconfiguration(ngx_conf_t *cf)
@@ -367,13 +422,13 @@ _hc_http_postconfiguration(ngx_conf_t *cf)
 
     for (ngx_uint_t ihc = 0; ihc < hmc->healthchecks.nelts; ihc ++) {
         ngx_healthcheck_http_hc_t *hc = &(((ngx_healthcheck_http_hc_t *)hmc->healthchecks.elts)[ihc]);
-        ngx_http_upstream_conf_t  *uc =
-                (ngx_http_upstream_conf_t *)hc->clc->loc_conf[ngx_http_proxy_module.ctx_index];
+        ngx_http_upstream_conf_t  *uc = _hc_http_loc_upstream_conf(cf, hc->clc);
 
-        if (!uc || !uc->upstream || !(uc->upstream->flags & NGX_HTTP_UPSTREAM_CREATE) ) {
+        if (!uc || !uc->upstream) {
             ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                    "\"health_check\" directive require local \"proxy_pass\" with valid \"upstream\" block"
-                    " in %V:%ui", &hc->cf_file, hc->cf_line);
+                    "\"health_check\" directive require local \"proxy_pass\" or "
+                    "\"grpc_pass\" with valid \"upstream\" block"
+                    " in %V:%ui", hc->cf_file, hc->cf_line);
             return NGX_ERROR;
         }
         hc->upstream = uc->upstream;
@@ -394,24 +449,53 @@ _hc_http_postconfiguration(ngx_conf_t *cf)
             }
         }
 
-        /* Keep only the first health_check per upstream; warn and ignore the rest. */
         {
             ngx_array_t *existing = ngx_healthcheck_uphc_lookup(
                                         &hmc->upstreams_hcs, hc->upstream);
-            if (existing && existing->nelts > 0) {
-                ngx_log_error(NGX_LOG_WARN, cf->log, 0,
-                              "\"health_check\" for upstream \"%V\" already "
-                              "defined; ignoring subsequent directive in %V:%ui",
-                              &hc->upstream->host, hc->cf_file, hc->cf_line);
-            } else if (!ngx_healthcheck_uphc_insert(cf->pool,
-                                                    &hmc->upstreams_hcs,
-                                                    hc->upstream, hc))
+            ngx_uint_t   i;
+
+            if (existing) {
+                for (i = 0; i < existing->nelts; i++) {
+                    ngx_healthcheck_http_hc_t *prev =
+                        ((ngx_healthcheck_http_hc_t **) existing->elts)[i];
+
+                    if (prev
+                        && prev->type == hc->type
+                        && prev->interval == hc->interval
+                        && prev->jitter == hc->jitter
+                        && prev->timeout == hc->timeout
+                        && prev->keepalive_time == hc->keepalive_time
+                        && prev->fails == hc->fails
+                        && prev->passes == hc->passes
+                        && prev->mandatory == hc->mandatory
+                        && prev->port == hc->port
+                        && ngx_healthcheck_strcmp_str(&prev->uri, &hc->uri) == 0
+                        && ngx_healthcheck_strcmp_str(&prev->match_name,
+                                                      &hc->match_name) == 0)
+                    {
+                        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                                      "duplicate \"health_check\" for upstream "
+                                      "\"%V\" in %V:%ui",
+                                      &hc->upstream->host, hc->cf_file,
+                                      hc->cf_line);
+                        return NGX_ERROR;
+                    }
+                }
+            }
+
+            if (!ngx_healthcheck_uphc_insert(cf->pool,
+                                             &hmc->upstreams_hcs,
+                                             hc->upstream, hc))
             {
                 ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
                               "postconfiguration:: error with creation an "
                               "internal index");
                 return NGX_ERROR;
             }
+
+            existing = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs,
+                                                   hc->upstream);
+            hc->hc_id = existing ? existing->nelts - 1 : 0;
         }
         hc->regex_h1_header = hmc->regex_h1_header;
         hc->regex_h1_status = hmc->regex_h1_status;
@@ -642,14 +726,6 @@ _hc_http_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_healthcheck_http_main_t  *mc  = conf;
     ngx_http_core_loc_conf_t     *clc = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
-
-    if (mc->healthchecks.nelts) {
-        ngx_healthcheck_http_hc_t *hcc_prev =
-                &((ngx_healthcheck_http_hc_t *)mc->healthchecks.elts)[mc->healthchecks.nelts - 1];
-        if (hcc_prev->clc == clc) {
-            return "second \"health_check\" directive on the same location";
-        }
-    }
 
     ngx_healthcheck_http_hc_t *hc = ngx_array_push(&mc->healthchecks);
     if (!hc) {
@@ -1189,40 +1265,43 @@ _hc_stream_add_peer(
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
         ngx_slab_pool_t  *pool = (ngx_slab_pool_t *) hmc->shm->shm.addr;
 
-        ngx_hc_peer_ref_t ref = {
-            .name      = &us->host,
-            .sockaddr  = peer->sockaddr,
-            .socklen   = peer->socklen,
-            .upstream  = us,
-            .interval  = 5000,
-            .jitter    = 0,
-            .fails     = 1,
-            .passes    = 1,
-            .mandatory = 0
-        };
+        ngx_uint_t  ihc;
 
-        if (hcs->nelts > 0) {
-            ngx_healthcheck_stream_hc_t *hc0 =
-                ((ngx_healthcheck_stream_hc_t **) hcs->elts)[0];
-            if (hc0) {
-                if (hc0->interval) {
-                    ref.interval = hc0->interval;
+        for (ihc = 0; ihc < hcs->nelts; ihc++) {
+            ngx_healthcheck_stream_hc_t *hc =
+                ((ngx_healthcheck_stream_hc_t **) hcs->elts)[ihc];
+            ngx_hc_peer_ref_t ref = {
+                .name      = &us->host,
+                .sockaddr  = peer->sockaddr,
+                .socklen   = peer->socklen,
+                .upstream  = us,
+                .interval  = 5000,
+                .jitter    = 0,
+                .fails     = 1,
+                .passes    = 1,
+                .mandatory = 0,
+                .hc_id     = hc ? hc->hc_id : ihc
+            };
+
+            if (hc) {
+                if (hc->interval) {
+                    ref.interval = hc->interval;
                 }
-                ref.jitter = hc0->jitter;
-                if (hc0->fails) {
-                    ref.fails = hc0->fails;
+                ref.jitter = hc->jitter;
+                if (hc->fails) {
+                    ref.fails = hc->fails;
                 }
-                if (hc0->passes) {
-                    ref.passes = hc0->passes;
+                if (hc->passes) {
+                    ref.passes = hc->passes;
                 }
-                ref.mandatory = hc0->mandatory;
+                ref.mandatory = hc->mandatory;
+                ref.hc_id = hc->hc_id;
             }
-        }
 
-        /* add_peer takes a strong ref; release immediately after registration. */
-        hc_peer = ngx_hc_add_peer(ctx, pool, &ref);
-        if (hc_peer) {
-            ngx_hc_peer_release(ctx, hc_peer);
+            hc_peer = ngx_hc_add_peer(ctx, pool, &ref);
+            if (hc_peer) {
+                ngx_hc_peer_release(ctx, hc_peer);
+            }
         }
     }
 }
@@ -1238,25 +1317,18 @@ _hc_stream_is_peer_down(
 
     if (hmc && hmc->shm && hmc->shm->data && hmc->shm->shm.addr) {
         ngx_hc_shm_ctx_t *ctx  = hmc->shm->data;
-        ngx_hc_peer_t    *hc_peer = NULL;
+        ngx_uint_t        found = 0;
 
-        /* Primary lookup by name+sockaddr (insert key). */
         if (peers->name) {
-            hc_peer = ngx_hc_lookup(ctx, peers->name,
-                                    (struct sockaddr *) peer->sockaddr,
-                                    peer->socklen);
+            down = ngx_hc_peer_any_down(ctx, peers->name,
+                                        (struct sockaddr *) peer->sockaddr,
+                                        peer->socklen, &found);
         }
 
-        /* Fallback by sockaddr only if name mismatches the insert-time key. */
-        if (hc_peer == NULL) {
-            hc_peer = ngx_hc_lookup_by_sockaddr(ctx,
-                                    (struct sockaddr *) peer->sockaddr,
-                                    peer->socklen);
-        }
-
-        if (hc_peer) {
-            down = hc_peer->down ? 1 : 0;
-            ngx_hc_peer_release(ctx, hc_peer);
+        if (found == 0) {
+            down = ngx_hc_peer_any_down_by_sockaddr(ctx,
+                                        (struct sockaddr *) peer->sockaddr,
+                                        peer->socklen, &found);
         }
     }
     return down;
@@ -1304,24 +1376,51 @@ _hc_stream_postconfiguration(ngx_conf_t *cf)
             }
         }
 
-        /* Keep only the first health_check per upstream; warn and ignore the rest. */
         {
             ngx_array_t *existing = ngx_healthcheck_uphc_lookup(
                                         &hmc->upstreams_hcs, hc->upstream);
-            if (existing && existing->nelts > 0) {
-                ngx_log_error(NGX_LOG_WARN, cf->log, 0,
-                              "\"health_check\" for upstream \"%V\" already "
-                              "defined; ignoring subsequent directive in %V:%ui",
-                              &hc->upstream->host, hc->cf_file, hc->cf_line);
-            } else if (!ngx_healthcheck_uphc_insert(cf->pool,
-                                                    &hmc->upstreams_hcs,
-                                                    hc->upstream, hc))
+            ngx_uint_t   i;
+
+            if (existing) {
+                for (i = 0; i < existing->nelts; i++) {
+                    ngx_healthcheck_stream_hc_t *prev =
+                        ((ngx_healthcheck_stream_hc_t **) existing->elts)[i];
+
+                    if (prev
+                        && prev->type == hc->type
+                        && prev->interval == hc->interval
+                        && prev->jitter == hc->jitter
+                        && prev->timeout == hc->timeout
+                        && prev->fails == hc->fails
+                        && prev->passes == hc->passes
+                        && prev->mandatory == hc->mandatory
+                        && prev->port == hc->port
+                        && ngx_healthcheck_strcmp_str(&prev->match_name,
+                                                      &hc->match_name) == 0)
+                    {
+                        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                                      "duplicate \"health_check\" for upstream "
+                                      "\"%V\" in %V:%ui",
+                                      &hc->upstream->host, hc->cf_file,
+                                      hc->cf_line);
+                        return NGX_ERROR;
+                    }
+                }
+            }
+
+            if (!ngx_healthcheck_uphc_insert(cf->pool,
+                                             &hmc->upstreams_hcs,
+                                             hc->upstream, hc))
             {
                 ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
                               "postconfiguration:: error with creation an "
                               "internal index");
                 return NGX_ERROR;
             }
+
+            existing = ngx_healthcheck_uphc_lookup(&hmc->upstreams_hcs,
+                                                   hc->upstream);
+            hc->hc_id = existing ? existing->nelts - 1 : 0;
         }
     }
 
@@ -1536,14 +1635,6 @@ _hc_stream_directive_health_check(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
 {
     ngx_healthcheck_stream_main_t *mc  = conf;
     ngx_stream_core_srv_conf_t    *csc = ngx_stream_conf_get_module_srv_conf(cf, ngx_stream_core_module);
-
-    if (mc->healthchecks.nelts) {
-        ngx_healthcheck_stream_hc_t *hcc_prev =
-                &((ngx_healthcheck_stream_hc_t *)mc->healthchecks.elts)[mc->healthchecks.nelts - 1];
-        if (hcc_prev->csc == csc) {
-            return "second \"health_check\" directive on the same server";
-        }
-    }
 
     ngx_healthcheck_stream_hc_t *hc = ngx_array_push(&mc->healthchecks);
     if (!hc) {

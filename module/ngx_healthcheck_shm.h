@@ -61,6 +61,12 @@ typedef struct ngx_hc_peer_s {
     socklen_t                socklen;
 
     /*
+     * Index of the health_check directive that owns this SHM object
+     * (0 for a single check).  Identity is (upstream, sockaddr, hc_id).
+     */
+    ngx_uint_t               hc_id;
+
+    /*
      * Do NOT store process-local configuration pointers here.
      * They become dangling after nginx -s reload (config is process-private).
      * The field is kept for ABI stability but is always NULL.
@@ -91,6 +97,7 @@ typedef struct {
     ngx_uint_t            fails;
     ngx_uint_t            passes;
     ngx_uint_t            mandatory;
+    ngx_uint_t            hc_id;        /* health_check index on this upstream */
 } ngx_hc_peer_ref_t;
 
 typedef void (*ngx_hc_peer_cb_pt)(ngx_hc_peer_ref_t *peer_ref, void *data);
@@ -160,10 +167,28 @@ ngx_hc_peer_t  *ngx_hc_add_peer(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 ngx_hc_peer_t  *ngx_hc_lookup(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,
                                struct sockaddr *sa, socklen_t socklen);
 
-/* Fallback lookup by sockaddr only (name ignored). Increments refs. */
+/* Fallback lookup by sockaddr only (name ignored). Increments refs.
+ * With multiple checks per peer this returns an arbitrary matching
+ * object (lowest hc_id in walk order). Prefer ngx_hc_peer_any_down(). */
 ngx_hc_peer_t  *ngx_hc_lookup_by_sockaddr(ngx_hc_shm_ctx_t *ctx,
                                           struct sockaddr *sa,
                                           socklen_t socklen);
+
+/*
+ * Plus-style aggregation: peer is down if ANY matching SHM object is down.
+ * Lookup by upstream name + sockaddr across all hc_id.  *found (optional)
+ * is set to the number of matching objects.  Returns 1 if any is down,
+ * 0 if none are down (including the not-found case).
+ */
+ngx_uint_t      ngx_hc_peer_any_down(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,
+                                     struct sockaddr *sa, socklen_t socklen,
+                                     ngx_uint_t *found);
+
+/* Same OR across every object with this sockaddr (name ignored). */
+ngx_uint_t      ngx_hc_peer_any_down_by_sockaddr(ngx_hc_shm_ctx_t *ctx,
+                                                 struct sockaddr *sa,
+                                                 socklen_t socklen,
+                                                 ngx_uint_t *found);
 
 /*
  * Drop a reference obtained from ngx_hc_lookup() or ngx_hc_add_peer().

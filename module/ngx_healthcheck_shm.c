@@ -12,6 +12,7 @@ struct ngx_hc_hash_node_s {
     ngx_str_t               upstream;
     struct sockaddr_storage sockaddr;
     socklen_t               socklen;
+    ngx_uint_t              hc_id;
     ngx_hc_peer_t          *peer;
 };
 
@@ -63,6 +64,7 @@ typedef struct {
     ngx_str_t               upstream;
     struct sockaddr        *sockaddr;
     socklen_t               socklen;
+    ngx_uint_t              hc_id;
 } ngx_hc_key_t;
 
 #define NGX_HC_RECONCILE_INTERVAL   15000
@@ -85,7 +87,7 @@ typedef struct {
 /* ================================================================== */
 
 /*
- * Compare two peer keys: sockaddr first (more unique), then upstream name.
+ * Compare two peer keys: sockaddr, then hc_id, then upstream name.
  */
 static ngx_int_t
 ngx_hc_key_cmp(const ngx_hc_key_t *a, const ngx_hc_key_t *b)
@@ -98,6 +100,10 @@ ngx_hc_key_cmp(const ngx_hc_key_t *a, const ngx_hc_key_t *b)
         return rc;
     }
 
+    if (a->hc_id != b->hc_id) {
+        return (a->hc_id < b->hc_id) ? -1 : 1;
+    }
+
     if (a->upstream.len != b->upstream.len) {
         return (a->upstream.len < b->upstream.len) ? -1 : 1;
     }
@@ -106,15 +112,18 @@ ngx_hc_key_cmp(const ngx_hc_key_t *a, const ngx_hc_key_t *b)
 }
 
 /*
- * CRC32 of upstream name + sockaddr.
+ * CRC32 of upstream name + sockaddr + hc_id.
  */
 static uint32_t
 ngx_hc_key_hash(const ngx_hc_key_t *key)
 {
-    uint32_t  h;
+    uint32_t   h;
+    ngx_uint_t hc_id;
 
     h = ngx_crc32_short(key->upstream.data, key->upstream.len);
     ngx_crc32_update(&h, (u_char *) key->sockaddr, key->socklen);
+    hc_id = key->hc_id;
+    ngx_crc32_update(&h, (u_char *) &hc_id, sizeof(hc_id));
     return h;
 }
 
@@ -271,7 +280,7 @@ ngx_hc_hash_node_free(ngx_slab_pool_t *pool, ngx_hc_hash_node_t *node,
 static ngx_hc_peer_t *
 ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
                    ngx_str_t *upstream, struct sockaddr *sa, socklen_t socklen,
-                   ngx_atomic_t *peer_count)
+                   ngx_uint_t hc_id, ngx_atomic_t *peer_count)
 {
     uint32_t             idx;
     ngx_hc_hash_node_t  *node, *p;
@@ -281,12 +290,14 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
     key.upstream = *upstream;
     key.sockaddr = sa;
     key.socklen = socklen;
+    key.hc_id = hc_id;
     idx = ngx_hc_key_hash(&key) & (h->size - 1);
 
     for (p = h->buckets[idx]; p; p = p->next) {
         tkey.upstream = p->upstream;
         tkey.sockaddr = (struct sockaddr *) &p->sockaddr;
         tkey.socklen = p->socklen;
+        tkey.hc_id = p->hc_id;
         if (ngx_hc_key_cmp(&key, &tkey) == 0) {
             return p->peer;
         }
@@ -318,6 +329,7 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
     }
     ngx_memcpy(&node->sockaddr, sa, socklen);
     node->socklen = socklen;
+    node->hc_id = hc_id;
 
     value = ngx_slab_calloc(pool, sizeof(ngx_hc_peer_t));
     if (value == NULL) {
@@ -330,6 +342,7 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
     }
     ngx_memcpy(&value->sockaddr, sa, socklen);
     value->socklen = socklen;
+    value->hc_id = hc_id;
     value->owner = NGX_INVALID_PID;
     value->refs = 0;          /* ngx_atomic_t */
     value->hash_node = node;
@@ -373,6 +386,7 @@ ngx_hc_lookup(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,
     key.upstream = *name;
     key.sockaddr = sa;
     key.socklen = socklen;
+    key.hc_id = 0;
     idx = ngx_hc_key_hash(&key) & (h->size - 1);
 
     ngx_shmtx_lock(&h->mutex);
@@ -381,6 +395,7 @@ ngx_hc_lookup(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,
         tkey.upstream = p->upstream;
         tkey.sockaddr = (struct sockaddr *) &p->sockaddr;
         tkey.socklen = p->socklen;
+        tkey.hc_id = p->hc_id;
         if (ngx_hc_key_cmp(&key, &tkey) == 0) {
             value = p->peer;
             if (value) {
@@ -433,6 +448,71 @@ ngx_hc_lookup_by_sockaddr(ngx_hc_shm_ctx_t *ctx,
     ngx_shmtx_unlock(&h->mutex);
 
     return value;
+}
+
+
+ngx_uint_t
+ngx_hc_peer_any_down(ngx_hc_shm_ctx_t *ctx, ngx_str_t *name,
+                     struct sockaddr *sa, socklen_t socklen,
+                     ngx_uint_t *found)
+{
+    ngx_uint_t           b, n = 0, down = 0;
+    ngx_hc_hash_node_t  *p;
+    ngx_hc_hash_t       *h;
+
+    if (found) {
+        *found = 0;
+    }
+
+    if (ctx == NULL || ctx->hash == NULL || sa == NULL || socklen == 0) {
+        return 0;
+    }
+
+    h = ctx->hash;
+
+    ngx_shmtx_lock(&h->mutex);
+
+    for (b = 0; b < h->size; b++) {
+        for (p = h->buckets[b]; p; p = p->next) {
+            if (p->socklen != socklen
+                || ngx_cmp_sockaddr(sa, socklen,
+                                    (struct sockaddr *) &p->sockaddr,
+                                    p->socklen, 1) != 0)
+            {
+                continue;
+            }
+
+            if (name && name->data && name->len) {
+                if (p->upstream.len != name->len
+                    || ngx_strncmp(p->upstream.data, name->data, name->len) != 0)
+                {
+                    continue;
+                }
+            }
+
+            n++;
+            if (p->peer && p->peer->down) {
+                down = 1;
+            }
+        }
+    }
+
+    ngx_shmtx_unlock(&h->mutex);
+
+    if (found) {
+        *found = n;
+    }
+
+    return down;
+}
+
+
+ngx_uint_t
+ngx_hc_peer_any_down_by_sockaddr(ngx_hc_shm_ctx_t *ctx,
+                                 struct sockaddr *sa, socklen_t socklen,
+                                 ngx_uint_t *found)
+{
+    return ngx_hc_peer_any_down(ctx, NULL, sa, socklen, found);
 }
 
 
@@ -723,7 +803,8 @@ ngx_hc_mark_peer_cb(ngx_hc_peer_ref_t *peer_ref, void *data)
 
     value = ngx_hc_hash_insert(mc->ctx->hash, mc->pool,
                                peer_ref->name, peer_ref->sockaddr,
-                               peer_ref->socklen, &mc->ctx->peer_count);
+                               peer_ref->socklen, peer_ref->hc_id,
+                               &mc->ctx->peer_count);
     if (value == NULL) {
         ngx_shmtx_unlock(&mc->ctx->timers->mutex);
         ngx_shmtx_unlock(&mc->ctx->hash->mutex);
@@ -994,7 +1075,7 @@ ngx_hc_add_peer(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 
     value = ngx_hc_hash_insert(ctx->hash, pool, peer_ref->name,
                                peer_ref->sockaddr, peer_ref->socklen,
-                               &ctx->peer_count);
+                               peer_ref->hc_id, &ctx->peer_count);
 
     if (value) {
         /* deliberately NOT storing peer_ref->upstream (dangling after reload) */
@@ -1265,6 +1346,7 @@ ngx_hc_peer_apply_config(ngx_hc_peer_t *value, ngx_hc_peer_ref_t *peer_ref)
     value->jitter   = peer_ref->jitter;
     value->fails    = peer_ref->fails  ? peer_ref->fails  : 1;
     value->passes   = peer_ref->passes ? peer_ref->passes : 1;
+    value->hc_id    = peer_ref->hc_id;
 
     if (is_new) {
         /* mandatory -> start down until first successful checks;
@@ -1857,19 +1939,19 @@ ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size,
 
             if (owner != NGX_INVALID_PID) {
                 p = ngx_slprintf(p, last,
-                                 "  %*s up=%V checking(%P) down=%A refs=%A "
+                                 "  %*s up=%V hc=%ui checking(%P) down=%A refs=%A "
                                  "int=%M jit=%M f=%ui/%ui p=%ui/%ui\n",
                                  (int) addr_len, addr,
-                                 &up, owner, down, refs,
+                                 &up, peer->hc_id, owner, down, refs,
                                  peer->interval, peer->jitter,
                                  peer->fall_count, peer->fails,
                                  peer->rise_count, peer->passes);
             } else {
                 p = ngx_slprintf(p, last,
-                                 "  %*s up=%V free down=%A refs=%A "
+                                 "  %*s up=%V hc=%ui free down=%A refs=%A "
                                  "int=%M jit=%M f=%ui/%ui p=%ui/%ui\n",
                                  (int) addr_len, addr,
-                                 &up, down, refs,
+                                 &up, peer->hc_id, down, refs,
                                  peer->interval, peer->jitter,
                                  peer->fall_count, peer->fails,
                                  peer->rise_count, peer->passes);

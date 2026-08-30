@@ -245,15 +245,16 @@ peer_report_down() {
     local report line
     # HTTP SHM first, then STREAM SHM (nc :18081)
     report=$(curl -s --max-time 3 "http://127.0.0.1:18080/hc-report" 2>/dev/null || true)
-    line=$(echo "$report" | grep -E ":${port}([[:space:]]|$)" | head -1 || true)
+    line=$(echo "$report" | grep -E ":${port}([[:space:]]|$)" || true)
     if [[ -z "$line" ]]; then
         report=$(nc -w 2 127.0.0.1 18081 2>/dev/null || true)
-        line=$(echo "$report" | grep -E ":${port}([[:space:]]|$)" | head -1 || true)
+        line=$(echo "$report" | grep -E ":${port}([[:space:]]|$)" || true)
     fi
     if [[ -z "$line" ]]; then
         echo "missing"
         return
     fi
+    # Multi-HC: fail-any — peer is down if ANY SHM object for this port is down.
     if echo "$line" | grep -qE 'down=1([^0-9]|$)'; then
         echo "1"
     elif echo "$line" | grep -qE 'down=0([^0-9]|$)'; then
@@ -511,6 +512,16 @@ check_nginx_alive "param early"
 peer_expect_down "M01 mandatory early (before first pass)" 18201
 peer_expect_up   "M02 no mandatory early (starts up)"     18202
 peer_expect_down "R01 mandatory+passes=5 early (still down)" 18222
+# Wait until both SHM objects exist, otherwise OR sees only hc=0 (down=0).
+for _i in 1 2 3 4 5 6 7 8 9 10; do
+    _x05=$(curl -s --max-time 2 "http://127.0.0.1:18080/hc-report" 2>/dev/null || true)
+    _n05=$(echo "$_x05" | grep -cE ':18155([[:space:]]|$)' || true)
+    if [[ "$_n05" -ge 2 ]]; then
+        break
+    fi
+    sleep 0.05
+done
+peer_expect_down "X05 mandatory on 2nd HC early" 18155
 
 echo ""
 echo "--- Param scenarios: mid snapshot (~1s, under fails/passes threshold) ---"
@@ -520,6 +531,7 @@ check_nginx_alive "param mid"
 peer_expect_up   "F01 fails=5 mid (not yet down)" 18221
 # passes=5: fewer than 5 successes so far -> still down
 peer_expect_down "R01 passes=5 mid (not yet up)" 18222
+peer_expect_down "X05 mandatory on 2nd HC mid" 18155
 
 log_info "Waiting ${WAIT_SEC}s for remaining health checks to stabilize..."
 sleep "$WAIT_SEC"
@@ -529,6 +541,7 @@ echo ""
 echo "--- Param scenarios: late snapshot (after stabilize) ---"
 peer_expect_up   "M01 mandatory late (after passes)" 18201
 peer_expect_up   "M02 no mandatory late"             18202
+peer_expect_up   "X05 mandatory on 2nd HC late"      18155
 peer_expect_down "F01 fails=5 late (down after 5 fails)" 18221
 peer_expect_up   "R01 passes=5 late (up after 5 passes)" 18222
 
@@ -728,13 +741,78 @@ http_expect_up "T01 HTTP timeout=2s" "/t01" "T01-TIMEOUT-OK"
 peer_expect_up "T02 STREAM timeout=1s pure TCP" 19140
 stream_tcp_expect_up "T02 STREAM timeout=1s client" 19042 "CO01-PURE-TCP-OK"
 
-# X01: multi health_check on same upstream - first wins (match 200) -> UP
-http_expect_up "X01 multi-HC first wins" "/x01" "X01-MULTI-HC-OK"
-# warning about ignored second directive should appear in error log
+# X01: two health_check on same upstream, both match 200 -> UP
+http_expect_up "X01 multi-HC both live" "/x01" "X01-MULTI-HC-OK"
 if grep -q 'already defined; ignoring subsequent' "$ERROR_LOG" 2>/dev/null; then
-    log_ok "X01 multi-HC ignore warning in error log"
+    log_fail "X01 unexpected 'ignoring subsequent' warning in error log"
 else
-    log_fail "X01 multi-HC expected 'ignoring subsequent' warning in error log"
+    log_ok "X01 no ignore-subsequent warning"
+fi
+report=$(curl -s --max-time 3 "http://127.0.0.1:18080/hc-report" 2>/dev/null || true)
+nlines=$(echo "$report" | grep -cE ':18151([[:space:]]|$)' || true)
+if [[ "$nlines" -ge 2 ]]; then
+    log_ok "X01 report has $nlines SHM objects for :18151"
+else
+    log_fail "X01 expected >=2 report lines for :18151, got $nlines"
+fi
+
+# X02: second check uri=/fail returns 503 -> fail-any DOWN
+http_expect_down "X02 multi-HC fail-any" "/x02"
+
+# X03: two health_check in one location, both pass -> UP
+http_expect_up "X03 two HC in one location" "/x03" "X03-SAME-LOC-OK"
+
+# X04: two STREAM health_check in one server, connect-only -> UP
+peer_expect_up "X04 STREAM multi-HC connect-only" 19140
+stream_tcp_expect_up "X04 STREAM multi-HC client" 19045 "CO01-PURE-TCP-OK"
+
+# X06: two intervals visible in report
+report=$(curl -s --max-time 3 "http://127.0.0.1:18080/hc-report" 2>/dev/null || true)
+x06=$(echo "$report" | grep -E ':18156([[:space:]]|$)' || true)
+if echo "$x06" | grep -q 'hc=0' && echo "$x06" | grep -q 'hc=1' \
+   && echo "$x06" | grep -q 'int=1000' && echo "$x06" | grep -q 'int=3000'; then
+    log_ok "X06 report has hc=0/1 and int=1000/3000"
+else
+    log_fail "X06 expected hc=0/1 and int=1000/3000 in report"
+    echo "       lines: $x06"
+fi
+http_expect_up "X06 different interval client" "/x06" "X06-INT-OK"
+
+# X07: HTTP + gRPC on one upstream
+http_expect_up "X07 HTTP+gRPC client" "/x07" "X01-MULTI-HC-OK"
+x07=$(echo "$(curl -s --max-time 3 http://127.0.0.1:18080/hc-report 2>/dev/null || true)" \
+      | grep -E ':18151([[:space:]]|$)' | grep 'u_x07' || true)
+if echo "$x07" | grep -q 'hc=0' && echo "$x07" | grep -q 'hc=1'; then
+    log_ok "X07 two SHM objects on u_x07"
+else
+    # name in report is up=u_x07
+    x07=$(curl -s --max-time 3 "http://127.0.0.1:18080/hc-report" 2>/dev/null || true)
+    n07=$(echo "$x07" | grep -cE 'up=u_x07' || true)
+    if [[ "$n07" -ge 2 ]]; then
+        log_ok "X07 two SHM objects on u_x07 (n=$n07)"
+    else
+        log_fail "X07 expected >=2 report lines for u_x07, got $n07"
+    fi
+fi
+
+# X09: STREAM fail-any (closed probe port)
+stream_tcp_expect_down "X09 STREAM fail-any client" 19046 "X09-STREAM-OK"
+
+# X10: duplicate identical health_check rejected by nginx -t
+X10_CONF="$SCRIPT_DIR/test-nginx-hc-x10-dup.conf"
+X10_LOG="${NGINX_PREFIX}/test-nginx-x10-t.log"
+if "$NGINX_BIN" -t -e "${NGINX_PREFIX}/test-nginx-x10-error.log" -p "$NGINX_PREFIX" \
+        -c "$X10_CONF" -g "daemon off;" >"$X10_LOG" 2>&1; then
+    log_fail "X10 nginx -t unexpectedly succeeded on duplicate health_check"
+else
+    if grep -q 'duplicate "health_check"' "$X10_LOG" \
+       || grep -q 'duplicate "health_check"' "${NGINX_PREFIX}/test-nginx-x10-error.log" 2>/dev/null; then
+        log_ok "X10 duplicate health_check rejected"
+    else
+        log_fail "X10 nginx -t failed but without duplicate health_check message"
+        echo "       --- $X10_LOG ---"
+        cat "$X10_LOG" 2>/dev/null | tail -20 || true
+    fi
 fi
 
 check_nginx_alive "connect-only/timeout/multi-HC"
@@ -907,6 +985,18 @@ peer_expect_up "K01 peer UP" 18601
 peer_expect_up "K03 peer UP" 18603
 peer_expect_up "K04 peer UP" 18604
 peer_expect_up "K05 peer UP" 18605
+
+# Do not reset: parked keepalive fds would make accept=0 after reset.
+x08_req=$(backend_get_counter 18157 request_count)
+x08_acc=$(backend_get_counter 18157 accept_count)
+if [[ "$x08_req" =~ ^[0-9]+$ && "$x08_acc" =~ ^[0-9]+$ \
+      && "$x08_req" -ge 4 && "$x08_acc" -ge 2 \
+      && "$((x08_acc * 5))" -lt "$x08_req" ]]; then
+    log_ok "X08 two uri keepalive not shared (accept=$x08_acc request=$x08_req)"
+else
+    log_fail "X08 expected accept>=2 and accept*5 < request>=4, got accept=$x08_acc request=$x08_req"
+fi
+http_expect_up "X08 two uri keepalive client" "/x08" "X08-KA-OK"
 
 check_nginx_alive "keepalive_time scenarios"
 
