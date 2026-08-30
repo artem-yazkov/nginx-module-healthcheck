@@ -580,6 +580,7 @@ _hc_http_create_loc_conf(ngx_conf_t *cf)
     }
 
     lc->fl_report = NGX_CONF_UNSET;
+    lc->report_fmt = NGX_CONF_UNSET_UINT;
 
     return lc;
 }
@@ -591,6 +592,8 @@ _hc_http_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_healthcheck_http_loc_t *conf = child;
 
     ngx_conf_merge_value(conf->fl_report, prev->fl_report, 0);
+    ngx_conf_merge_uint_value(conf->report_fmt, prev->report_fmt,
+                              NGX_HC_REPORT_TEXT);
 
     return NGX_CONF_OK;
 }
@@ -600,10 +603,42 @@ _hc_http_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
  */
 
 static char *
+_hc_parse_report_fmt(ngx_conf_t *cf, ngx_uint_t *fmt)
+{
+    ngx_str_t *params = cf->args->elts;
+
+    *fmt = NGX_HC_REPORT_TEXT;
+
+    if (cf->args->nelts == 1) {
+        return NGX_CONF_OK;
+    }
+
+    if (cf->args->nelts != 2) {
+        return "invalid number of arguments in \"health_check_report\"";
+    }
+
+    if (!ngx_strcmp_ntchar(&params[1], "text")) {
+        *fmt = NGX_HC_REPORT_TEXT;
+    } else if (!ngx_strcmp_ntchar(&params[1], "prometheus")) {
+        *fmt = NGX_HC_REPORT_PROM;
+    } else {
+        return "\"health_check_report\" argument must be text or prometheus";
+    }
+
+    return NGX_CONF_OK;
+}
+
+static char *
 _hc_http_directive_health_check_report(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_healthcheck_http_loc_t *lc = conf;
     ngx_http_core_loc_conf_t  *clc = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+    char                      *rv;
+
+    rv = _hc_parse_report_fmt(cf, &lc->report_fmt);
+    if (rv != NGX_CONF_OK) {
+        return rv;
+    }
 
     lc->fl_report = 1;
     clc->handler  = ngx_http_shm_report;
@@ -1133,7 +1168,7 @@ _hc_http_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 ngx_command_t ngx_healthcheck_conf_http_directives[] = {
     { ngx_string("health_check_report"),
-      NGX_HTTP_LOC_CONF | NGX_CONF_NOARGS,
+      NGX_HTTP_LOC_CONF | NGX_CONF_NOARGS | NGX_CONF_TAKE1,
       _hc_http_directive_health_check_report,
       NGX_HTTP_LOC_CONF_OFFSET,
       0,
@@ -1495,6 +1530,7 @@ _hc_stream_create_srv_conf(ngx_conf_t *cf)
         return NULL;
     }
     sc->fl_report = NGX_CONF_UNSET;
+    sc->report_fmt = NGX_CONF_UNSET_UINT;
     return sc;
 }
 
@@ -1505,6 +1541,8 @@ _hc_stream_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_healthcheck_stream_srv_t  *cc = child;
 
     ngx_conf_merge_value(cc->fl_report, pc->fl_report, 0);
+    ngx_conf_merge_uint_value(cc->report_fmt, pc->report_fmt,
+                              NGX_HC_REPORT_TEXT);
     return NGX_CONF_OK;
 }
 
@@ -1513,6 +1551,12 @@ _hc_stream_directive_health_check_report(ngx_conf_t *cf, ngx_command_t *cmd, voi
 {
     ngx_healthcheck_stream_srv_t *sc = conf;
     ngx_stream_core_srv_conf_t  *csc = ngx_stream_conf_get_module_srv_conf(cf, ngx_stream_core_module);
+    char                        *rv;
+
+    rv = _hc_parse_report_fmt(cf, &sc->report_fmt);
+    if (rv != NGX_CONF_OK) {
+        return rv;
+    }
 
     sc->fl_report = 1;
     csc->handler = ngx_stream_shm_report;
@@ -1864,7 +1908,7 @@ _hc_stream_directive_match(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 ngx_command_t ngx_healthcheck_conf_stream_directives[] = {
     { ngx_string("health_check_report"),
-      NGX_STREAM_SRV_CONF | NGX_CONF_NOARGS,
+      NGX_STREAM_SRV_CONF | NGX_CONF_NOARGS | NGX_CONF_TAKE1,
       _hc_stream_directive_health_check_report,
       NGX_STREAM_SRV_CONF_OFFSET,
       0,

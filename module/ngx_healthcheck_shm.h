@@ -132,21 +132,69 @@ void             ngx_hc_start_timers(ngx_cycle_t *cycle, ngx_hc_run_t *run);
 void             ngx_hc_stop_run(ngx_hc_run_t *run);
 
 /*
- * Format a human-readable status report of the healthcheck shared zone
- * into buf.  Returns the number of bytes written (not counting the
- * terminating NUL).  Always NUL-terminates when size > 0.
- * Returns 0 if the zone is unavailable or size is 0.
- *
- * Snapshot is taken under the hash mutex; output may be truncated if
- * the buffer is too small (a trailing note is written when possible).
+ * Process-local snapshot of the healthcheck shared zone.
+ * Taken under the hash (+ timers) mutex; the struct and pointed-to
+ * arrays live in the caller-provided pool.
  */
+typedef enum {
+    NGX_HC_SNAP_OK = 0,
+    NGX_HC_SNAP_NO_ZONE,     /* zone pointer is NULL */
+    NGX_HC_SNAP_NOT_INIT,    /* zone exists but ctx/hash not ready */
+    NGX_HC_SNAP_BAD_HASH,
+    NGX_HC_SNAP_NO_TIMERS
+} ngx_hc_snap_status_t;
+
+typedef struct {
+    ngx_pid_t         pid;
+    ngx_atomic_int_t  checks;
+    ngx_atomic_int_t  walks;
+    unsigned          probing:1;
+    unsigned          reconciling:1;
+} ngx_hc_snap_worker_t;
+
+typedef struct {
+    u_char            addr[NGX_SOCKADDR_STRLEN];
+    ngx_uint_t        addr_len;
+    ngx_str_t         upstream;     /* pool copy */
+    ngx_uint_t        hc_id;
+    ngx_pid_t         owner;        /* NGX_INVALID_PID if free */
+    ngx_atomic_int_t  down;
+    ngx_atomic_int_t  refs;
+    ngx_msec_t        interval;
+    ngx_msec_t        jitter;
+    ngx_uint_t        fall_count;
+    ngx_uint_t        fails;
+    ngx_uint_t        rise_count;
+    ngx_uint_t        passes;
+} ngx_hc_snap_peer_t;
+
+typedef struct {
+    ngx_hc_snap_status_t   status;
+    ngx_str_t              zone_name;       /* pool copy */
+    size_t                 size;
+    size_t                 used;
+    size_t                 free_est;
+    ngx_atomic_int_t       peer_count;      /* SHM counter */
+    size_t                 max_peers;
+    ngx_uint_t             buckets;
+    ngx_atomic_int_t       generation;
+    ngx_uint_t             shm_generation;
+    ngx_uint_t             nworkers;
+    ngx_hc_snap_worker_t  *workers;
+    ngx_uint_t             npeers;          /* copied peer rows */
+    ngx_hc_snap_peer_t    *peers;
+    ngx_uint_t             peers_omitted;   /* walked but not copied */
+} ngx_hc_shm_snapshot_t;
+
 /*
- * shm_generation is the process-local postconfig counter
- * (ngx_http_generation / ngx_stream_generation) for this module.
+ * Build a snapshot of the zone.  Never returns NULL on a valid pool
+ * (allocation failures leave peer rows empty and keep header status).
+ * zone == NULL -> status NO_ZONE.
+ * shm_generation is ngx_http_generation / ngx_stream_generation.
  */
-size_t           ngx_hc_shm_report(ngx_shm_zone_t *zone,
-                                   u_char *buf, size_t size,
-                                   ngx_uint_t shm_generation);
+ngx_hc_shm_snapshot_t *ngx_hc_shm_snapshot(ngx_pool_t *pool,
+                                           ngx_shm_zone_t *zone,
+                                           ngx_uint_t shm_generation);
 
 /*
  * Insert or refresh a peer (e.g. after resolve).

@@ -75,8 +75,12 @@ typedef struct ngx_healthcheck_http_hc_s {
     ngx_uint_t                    hc_id;  /* index among HCs of this upstream */
 } ngx_healthcheck_http_hc_t;
 
+#define NGX_HC_REPORT_TEXT  0
+#define NGX_HC_REPORT_PROM  1
+
 typedef struct ngx_healthcheck_http_loc_s {
     ngx_flag_t fl_report;
+    ngx_uint_t report_fmt;   /* NGX_HC_REPORT_TEXT / NGX_HC_REPORT_PROM */
 } ngx_healthcheck_http_loc_t;
 
 #if (NGX_HEALTHCHECK_STRESS)
@@ -146,6 +150,7 @@ typedef struct ngx_healthcheck_stream_hc_s {
 
 typedef struct ngx_healthcheck_stream_srv_s {
     ngx_flag_t fl_report;
+    ngx_uint_t report_fmt;   /* NGX_HC_REPORT_TEXT / NGX_HC_REPORT_PROM */
 } ngx_healthcheck_stream_srv_t;
 
 typedef struct ngx_healthcheck_stream_main_s {

@@ -310,6 +310,96 @@ peer_expect_down() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# Prometheus report helpers (GET /hc-metrics)
+# ---------------------------------------------------------------------------
+PROM_URL="http://127.0.0.1:18080/hc-metrics"
+PROM_TEXT_URL="http://127.0.0.1:18080/hc-report-text"
+TEXT_URL="http://127.0.0.1:18080/hc-report"
+
+prom_http_code() {
+    local url="${1:-$PROM_URL}"
+    local method="${2:-GET}"
+    curl -s -o /dev/null -w '%{http_code}' --max-time 3 -X "$method" "$url" 2>/dev/null || echo "000"
+}
+
+prom_content_type() {
+    local url="${1:-$PROM_URL}"
+    curl -s -D - -o /dev/null --max-time 3 "$url" 2>/dev/null \
+        | tr -d '\r' \
+        | grep -i '^Content-Type:' \
+        | head -n1 \
+        || true
+}
+
+prom_body() {
+    local url="${1:-$PROM_URL}"
+    curl -s --max-time 3 "$url" 2>/dev/null || true
+}
+
+# First series value whose line starts with metric{ and contains ALL
+# following fixed strings (typically label fragments).
+prom_val() {
+    local body="$1"
+    local metric="$2"
+    shift 2
+    local line
+    line=$(echo "$body" | grep -E "^${metric}\\{" || true)
+    local frag
+    for frag in "$@"; do
+        line=$(echo "$line" | grep -F "$frag" || true)
+    done
+    echo "$line" | head -n1 | awk '{print $NF}'
+}
+
+prom_has_type() {
+    local body="$1"
+    local metric="$2"
+    local typ="$3"
+    echo "$body" | grep -qE "^# TYPE ${metric} ${typ}$"
+}
+
+# Raw HEAD: curl -I/-X HEAD + Content-Length is unreliable (exit != 0,
+# headers land in -o, code becomes "200000" via || echo 000).
+prom_head_probe() {
+    local url="${1:-$PROM_URL}"
+    python3 - "$url" <<'PY'
+import socket, sys
+from urllib.parse import urlparse
+u = urlparse(sys.argv[1])
+host = u.hostname or "127.0.0.1"
+port = u.port or 80
+path = u.path or "/"
+req = (
+    f"HEAD {path} HTTP/1.1\r\n"
+    f"Host: {host}\r\n"
+    f"Connection: close\r\n"
+    f"\r\n"
+).encode()
+s = socket.create_connection((host, port), 3)
+s.settimeout(3)
+s.sendall(req)
+chunks = []
+try:
+    while True:
+        b = s.recv(4096)
+        if not b:
+            break
+        chunks.append(b)
+except socket.timeout:
+    pass
+s.close()
+data = b"".join(chunks)
+if b"\r\n\r\n" in data:
+    hdr, body = data.split(b"\r\n\r\n", 1)
+else:
+    hdr, body = data, b""
+parts = hdr.split(None, 2)
+status = parts[1].decode("ascii", "replace") if len(parts) >= 2 else "000"
+print(f"{status} {len(body)}")
+PY
+}
+
 
 # ---------------------------------------------------------------------------
 # back-server control API (POST http://127.0.0.1:19999/set)
@@ -1097,13 +1187,240 @@ stream_tcp_expect_down "S26 TCP expect-first miss" 19026 "THIS-IS-NOT-THE-BANNER
 check_nginx_alive "STREAM scenarios"
 
 echo ""
-echo "--- SHM report: HTTP context (curl :18080/hc-report) ---"
-curl -s --max-time 2 "http://127.0.0.1:18080/hc-report" || true
+echo "--- Prometheus report (P01-P11) ---"
+
+# P01: HTTP protocol
+p01_get=$(prom_http_code "$PROM_URL" GET)
+p01_ct=$(prom_content_type "$PROM_URL")
+p01_head_probe=$(prom_head_probe "$PROM_URL" 2>/dev/null || echo "000 0")
+p01_head=${p01_head_probe%% *}
+p01_head_len=${p01_head_probe##* }
+p01_post=$(prom_http_code "$PROM_URL" POST)
+if [[ "$p01_get" == "200" ]] \
+   && echo "$p01_ct" | grep -qi 'text/plain' \
+   && echo "$p01_ct" | grep -q 'version=0.0.4'; then
+    log_ok "P01 GET /hc-metrics 200 + Content-Type version=0.0.4"
+else
+    log_fail "P01 GET expected 200 + version=0.0.4, got code=$p01_get ct='$p01_ct'"
+fi
+if [[ "$p01_head" == "200" && "${p01_head_len:-0}" == "0" ]]; then
+    log_ok "P01 HEAD /hc-metrics 200 empty body"
+else
+    log_fail "P01 HEAD expected 200 empty body, got code=$p01_head len=$p01_head_len"
+fi
+if [[ "$p01_post" == "405" ]]; then
+    log_ok "P01 POST /hc-metrics 405"
+else
+    log_fail "P01 POST expected 405, got $p01_post"
+fi
+
+# P02: default text vs explicit text vs prometheus
+p02_def=$(curl -s --max-time 3 "$TEXT_URL" 2>/dev/null || true)
+p02_txt=$(curl -s --max-time 3 "$PROM_TEXT_URL" 2>/dev/null || true)
+p02_prom=$(prom_body)
+if echo "$p02_def" | grep -q 'healthcheck shm' && echo "$p02_def" | grep -q 'peers:'; then
+    log_ok "P02 /hc-report is text"
+else
+    log_fail "P02 /hc-report missing text markers"
+fi
+if echo "$p02_txt" | grep -q 'healthcheck shm' && echo "$p02_txt" | grep -q 'peers:'; then
+    log_ok "P02 /hc-report-text is text"
+else
+    log_fail "P02 /hc-report-text missing text markers"
+fi
+if ! echo "$p02_prom" | grep -q 'healthcheck shm' \
+   && echo "$p02_prom" | grep -q '# TYPE nginx_healthcheck_peer_down gauge'; then
+    log_ok "P02 /hc-metrics is prometheus"
+else
+    log_fail "P02 /hc-metrics is not prometheus exposition"
+fi
+
+# P03: parity with text on u_x06 :18156 hc=0
+p03_text=$(echo "$p02_def" | grep -E ':18156([[:space:]]|$)' | grep 'up=u_x06' | grep 'hc=0' | head -n1 || true)
+p03_tdown=$(echo "$p03_text" | grep -oE 'down=[01]' | head -n1 | cut -d= -f2 || true)
+p03_tint=$(echo "$p03_text" | grep -oE 'int=[0-9]+' | head -n1 | cut -d= -f2 || true)
+if echo "$p03_text" | grep -q 'checking('; then
+    p03_tchk=1
+    p03_tpid=$(echo "$p03_text" | grep -oE 'checking\([0-9]+\)' | grep -oE '[0-9]+' | head -n1 || echo 0)
+else
+    p03_tchk=0
+    p03_tpid=0
+fi
+p03_pdown=$(prom_val "$p02_prom" nginx_healthcheck_peer_down \
+            'upstream="u_x06"' 'peer="127.0.0.1:18156"' 'hc_id="0"')
+p03_pint=$(prom_val "$p02_prom" nginx_healthcheck_peer_interval_milliseconds \
+           'upstream="u_x06"' 'peer="127.0.0.1:18156"' 'hc_id="0"')
+p03_pchk=$(prom_val "$p02_prom" nginx_healthcheck_peer_checking \
+           'upstream="u_x06"' 'peer="127.0.0.1:18156"' 'hc_id="0"')
+p03_ppid=$(prom_val "$p02_prom" nginx_healthcheck_peer_owner_pid \
+           'upstream="u_x06"' 'peer="127.0.0.1:18156"' 'hc_id="0"')
+p03_n=$(echo "$p02_def" | grep -oE 'peers=[0-9]+' | head -n1 | cut -d= -f2 || true)
+p03_pn=$(prom_val "$p02_prom" nginx_healthcheck_peers)
+if [[ -n "$p03_text" && "$p03_pdown" == "$p03_tdown" && "$p03_pint" == "$p03_tint" \
+   && "$p03_pchk" == "$p03_tchk" && "$p03_ppid" == "$p03_tpid" \
+   && -n "$p03_n" && "$p03_pn" == "$p03_n" ]]; then
+    log_ok "P03 text/prom parity u_x06:18156 hc=0 (down=$p03_tdown int=$p03_tint chk=$p03_tchk peers=$p03_n)"
+else
+    log_fail "P03 parity mismatch text='$p03_text' pdown=$p03_pdown/$p03_tdown pint=$p03_pint/$p03_tint pchk=$p03_pchk/$p03_tchk ppid=$p03_ppid/$p03_tpid peers=$p03_pn/$p03_n"
+fi
+
+# P04: multi-HC hc_id on :18151 (X01 / u_x01)
+p04_0=$(prom_val "$p02_prom" nginx_healthcheck_peer_down 'peer="127.0.0.1:18151"' 'hc_id="0"')
+p04_1=$(prom_val "$p02_prom" nginx_healthcheck_peer_down 'peer="127.0.0.1:18151"' 'hc_id="1"')
+p04_n=$(echo "$p02_prom" | grep -E '^nginx_healthcheck_peer_down\{' | grep -F 'peer="127.0.0.1:18151"' | grep -c 'hc_id=' || true)
+if [[ -n "$p04_0" && -n "$p04_1" && "$p04_n" -ge 2 ]]; then
+    log_ok "P04 peer_down has hc_id=0 and hc_id=1 for :18151 (n=$p04_n)"
+else
+    log_fail "P04 expected two hc_id series for :18151, got n=$p04_n v0=$p04_0 v1=$p04_1"
+fi
+
+# P05: zone header metrics
+p05_ok=1
+for m in nginx_healthcheck_shm_size_bytes nginx_healthcheck_shm_used_bytes \
+         nginx_healthcheck_shm_free_bytes nginx_healthcheck_peers \
+         nginx_healthcheck_peers_capacity nginx_healthcheck_hash_buckets \
+         nginx_healthcheck_generation nginx_healthcheck_shm_generation \
+         nginx_healthcheck_workers; do
+    if ! echo "$p02_prom" | grep -qE "^${m}\\{"; then
+        p05_ok=0
+        log_fail "P05 missing metric $m"
+    fi
+done
+p05_sz=$(prom_val "$p02_prom" nginx_healthcheck_shm_size_bytes)
+if [[ "$p05_ok" == "1" && "$p05_sz" =~ ^[0-9]+$ && "$p05_sz" -gt 0 ]]; then
+    log_ok "P05 zone header metrics present (size_bytes=$p05_sz)"
+elif [[ "$p05_ok" == "1" ]]; then
+    log_fail "P05 size_bytes not a positive integer: '$p05_sz'"
+fi
+
+# P06: worker metrics
+if prom_has_type "$p02_prom" nginx_healthcheck_worker_checks_total counter \
+   && prom_has_type "$p02_prom" nginx_healthcheck_worker_walks_total counter \
+   && prom_has_type "$p02_prom" nginx_healthcheck_worker_probing gauge \
+   && prom_has_type "$p02_prom" nginx_healthcheck_worker_reconciling gauge; then
+    log_ok "P06 worker TYPE lines (counter/gauge)"
+else
+    log_fail "P06 missing worker TYPE lines"
+fi
+p06_c=$(prom_val "$p02_prom" nginx_healthcheck_worker_checks_total 'worker="0"')
+p06_w=$(prom_val "$p02_prom" nginx_healthcheck_worker_walks_total 'worker="0"')
+p06_p=$(prom_val "$p02_prom" nginx_healthcheck_worker_pid 'worker="0"')
+if [[ "$p06_c" =~ ^[0-9]+$ && "$p06_w" =~ ^[0-9]+$ && "$p06_p" =~ ^[0-9]+$ ]]; then
+    log_ok "P06 worker 0 checks=$p06_c walks=$p06_w pid=$p06_p"
+else
+    log_fail "P06 worker 0 values not numeric c=$p06_c w=$p06_w pid=$p06_p"
+fi
+
+# P07: truncation gauges present and zero in this fixture
+p07_t=$(prom_val "$p02_prom" nginx_healthcheck_report_truncated)
+p07_o=$(prom_val "$p02_prom" nginx_healthcheck_report_peers_omitted)
+if [[ "$p07_t" == "0" && "$p07_o" == "0" ]]; then
+    log_ok "P07 report_truncated=0 peers_omitted=0"
+else
+    log_fail "P07 expected truncated=0 omitted=0, got t=$p07_t o=$p07_o"
+fi
+
+# P08: STREAM prometheus on :18082
+p08=$(nc -w 2 127.0.0.1 18082 2>/dev/null || true)
+if echo "$p08" | grep -q '# TYPE nginx_healthcheck_peer_down gauge' \
+   && ! echo "$p08" | grep -q '^HTTP/' \
+   && echo "$p08" | grep -q 'zone='; then
+    log_ok "P08 STREAM :18082 prometheus body"
+else
+    log_fail "P08 STREAM :18082 is not prometheus"
+fi
+
+# P09: nginx -t rejects bad format / extra args
+P09_CONF="$SCRIPT_DIR/test-nginx-hc-p09-bad-fmt.conf"
+P09_LOG="${NGINX_PREFIX}/test-nginx-p09-t.log"
+if "$NGINX_BIN" -t -e "${NGINX_PREFIX}/test-nginx-p09-error.log" -p "$NGINX_PREFIX" \
+        -c "$P09_CONF" -g "daemon off;" >"$P09_LOG" 2>&1; then
+    log_fail "P09 nginx -t unexpectedly succeeded on health_check_report json"
+else
+    if grep -q 'must be text or prometheus' "$P09_LOG" \
+       || grep -q 'must be text or prometheus' "${NGINX_PREFIX}/test-nginx-p09-error.log" 2>/dev/null; then
+        log_ok "P09 unknown format rejected"
+    else
+        log_fail "P09 nginx -t failed without format error"
+        echo "       --- $P09_LOG ---"
+        cat "$P09_LOG" 2>/dev/null | tail -20 || true
+    fi
+fi
+P09B_CONF="$SCRIPT_DIR/test-nginx-hc-p09-two-args.conf"
+P09B_LOG="${NGINX_PREFIX}/test-nginx-p09b-t.log"
+if "$NGINX_BIN" -t -e "${NGINX_PREFIX}/test-nginx-p09b-error.log" -p "$NGINX_PREFIX" \
+        -c "$P09B_CONF" -g "daemon off;" >"$P09B_LOG" 2>&1; then
+    log_fail "P09b nginx -t unexpectedly succeeded on two format args"
+else
+    if grep -qiE 'invalid number of arguments|must be text or prometheus' "$P09B_LOG" \
+       || grep -qiE 'invalid number of arguments|must be text or prometheus' \
+            "${NGINX_PREFIX}/test-nginx-p09b-error.log" 2>/dev/null; then
+        log_ok "P09b extra argument rejected"
+    else
+        log_fail "P09b nginx -t failed without argument error"
+        echo "       --- $P09B_LOG ---"
+        cat "$P09B_LOG" 2>/dev/null | tail -20 || true
+    fi
+fi
+
+# P10: two locations on one server stay distinct
+p10_t=$(curl -s --max-time 3 "$TEXT_URL" 2>/dev/null || true)
+p10_p=$(prom_body)
+if echo "$p10_t" | grep -q 'healthcheck shm' \
+   && echo "$p10_p" | grep -q '# TYPE nginx_healthcheck_peer_down gauge'; then
+    log_ok "P10 /hc-report and /hc-metrics stay distinct"
+else
+    log_fail "P10 locations clobbered each other"
+fi
+
+# P11: no SHM zone -> HTTP 404 for both formats
+P11_CONF="$SCRIPT_DIR/test-nginx-hc-p11-nozone.conf"
+P11_PID_FILE="${NGINX_PREFIX}/test-nginx-p11.pid"
+P11_ERR="${NGINX_PREFIX}/test-nginx-p11-error.log"
+: > "$P11_ERR"
+if "$NGINX_BIN" -e "$P11_ERR" -p "$NGINX_PREFIX" -c "$P11_CONF" \
+        >/dev/null 2>&1; then
+    sleep 0.3
+    p11_p=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
+            "http://127.0.0.1:18083/hc-metrics" 2>/dev/null || echo "000")
+    p11_t=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
+            "http://127.0.0.1:18083/hc-report" 2>/dev/null || echo "000")
+    if [[ "$p11_p" == "404" && "$p11_t" == "404" ]]; then
+        log_ok "P11 no-zone Prom/text both 404"
+    else
+        log_fail "P11 expected 404/404, got prom=$p11_p text=$p11_t"
+    fi
+    if [[ -f "$P11_PID_FILE" ]]; then
+        p11_pid=$(cat "$P11_PID_FILE" 2>/dev/null || true)
+        if [[ -n "$p11_pid" ]]; then
+            kill "$p11_pid" 2>/dev/null || true
+            wait "$p11_pid" 2>/dev/null || true
+        fi
+        rm -f "$P11_PID_FILE"
+    fi
+else
+    log_fail "P11 failed to start no-zone nginx"
+    tail -20 "$P11_ERR" 2>/dev/null || true
+fi
+
+check_nginx_alive "prometheus report"
+
+HC_REPORT_HTTP_TEXT="${NGINX_PREFIX}/hc-report-http-text.log"
+HC_REPORT_HTTP_PROM="${NGINX_PREFIX}/hc-report-http-prometheus.log"
+HC_REPORT_STREAM_TEXT="${NGINX_PREFIX}/hc-report-stream-text.log"
+HC_REPORT_STREAM_PROM="${NGINX_PREFIX}/hc-report-stream-prometheus.log"
+
+curl -s --max-time 3 "$TEXT_URL" >"$HC_REPORT_HTTP_TEXT" 2>/dev/null || true
+curl -s --max-time 3 "$PROM_URL" >"$HC_REPORT_HTTP_PROM" 2>/dev/null || true
+nc -w 2 127.0.0.1 18081 >"$HC_REPORT_STREAM_TEXT" 2>/dev/null || true
+nc -w 2 127.0.0.1 18082 >"$HC_REPORT_STREAM_PROM" 2>/dev/null || true
 
 echo ""
-echo "--- SHM report: STREAM context (nc :18081) ---"
-# stream health_check_report speaks plain TCP, not HTTP
-nc -w 2 127.0.0.1 18081 2>/dev/null || true
+echo "--- SHM reports written ---"
+echo "  http text:        $HC_REPORT_HTTP_TEXT"
+echo "  http prometheus:  $HC_REPORT_HTTP_PROM"
+echo "  stream text:      $HC_REPORT_STREAM_TEXT"
+echo "  stream prometheus:$HC_REPORT_STREAM_PROM"
 
 echo ""
 echo "=============================================="

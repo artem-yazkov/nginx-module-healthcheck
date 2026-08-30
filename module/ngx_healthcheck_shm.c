@@ -1701,7 +1701,7 @@ ngx_hc_init_zone(ngx_shm_zone_t *shm_zone, void *data)
 
 
 /* ================================================================== */
-/*  Status report                                                     */
+/*  Status snapshot                                                   */
 /* ================================================================== */
 
 /*
@@ -1712,68 +1712,82 @@ ngx_hc_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     (sizeof(ngx_hc_hash_node_t) + sizeof(ngx_hc_peer_t)  \
      + sizeof(ngx_hc_timer_node_t) + 64)
 
-/* compact size: 64m / 512k / 1234 */
-static u_char *
-ngx_hc_report_size(u_char *p, u_char *last, size_t n)
+static void
+ngx_hc_snap_copy_str(ngx_pool_t *pool, ngx_str_t *dst, ngx_str_t *src)
 {
-    if (n >= 1024 * 1024) {
-        return ngx_slprintf(p, last, "%uzm", n / (1024 * 1024));
+    dst->len = 0;
+    dst->data = NULL;
+
+    if (src == NULL || src->data == NULL || src->len == 0 || pool == NULL) {
+        return;
     }
-    if (n >= 1024) {
-        return ngx_slprintf(p, last, "%uzk", n / 1024);
+
+    dst->data = ngx_pnalloc(pool, src->len);
+    if (dst->data == NULL) {
+        return;
     }
-    return ngx_slprintf(p, last, "%uz", n);
+
+    ngx_memcpy(dst->data, src->data, src->len);
+    dst->len = src->len;
 }
 
-size_t
-ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size,
-                  ngx_uint_t shm_generation)
+ngx_hc_shm_snapshot_t *
+ngx_hc_shm_snapshot(ngx_pool_t *pool, ngx_shm_zone_t *zone,
+                    ngx_uint_t shm_generation)
 {
-    u_char               *p, *last;
-    ngx_uint_t            i, w, peers, buckets, nworkers;
-    ngx_atomic_int_t      peer_count;
-    size_t                total, used, free_est, header, max_peers;
-    ngx_hc_shm_ctx_t     *ctx;
-    ngx_hc_hash_t        *h;
-    ngx_hc_hash_node_t   *node;
-    ngx_hc_peer_t        *peer;
-    u_char                addr[NGX_SOCKADDR_STRLEN];
-    size_t                addr_len;
-    ngx_pid_t             owner, r_owner;
-    ngx_atomic_int_t      down, refs;
-    ngx_int_t             r_in_progress;
-    ngx_hc_worker_slot_t *workers;
-    u_char                probing[NGX_HC_WORKERS_MAX];
-    u_char                workers_ok;
+    ngx_hc_shm_snapshot_t *snap;
+    ngx_hc_shm_ctx_t      *ctx;
+    ngx_hc_hash_t         *h;
+    ngx_hc_hash_node_t    *node;
+    ngx_hc_peer_t         *peer;
+    ngx_hc_worker_slot_t  *workers;
+    ngx_uint_t             i, w, buckets, nworkers, cap;
+    ngx_atomic_int_t       peer_count;
+    size_t                 total, used, free_est, header, max_peers;
+    ngx_pid_t              owner, r_owner;
+    ngx_int_t              r_in_progress;
+    u_char                 workers_ok;
+    u_char                 probing[NGX_HC_WORKERS_MAX];
 
-    if (zone == NULL || buf == NULL || size == 0) {
-        return 0;
+    if (pool == NULL) {
+        return NULL;
     }
 
-    p = buf;
-    last = buf + size;
+    snap = ngx_pcalloc(pool, sizeof(ngx_hc_shm_snapshot_t));
+    if (snap == NULL) {
+        return NULL;
+    }
+
+    snap->shm_generation = shm_generation;
+
+    if (zone == NULL) {
+        snap->status = NGX_HC_SNAP_NO_ZONE;
+        return snap;
+    }
+
+    ngx_hc_snap_copy_str(pool, &snap->zone_name, &zone->shm.name);
 
     ctx = zone->data;
     if (ctx == NULL || ctx->hash == NULL || ctx->hash->buckets == NULL) {
-        p = ngx_slprintf(p, last, "healthcheck shm: zone not initialised\n");
-        goto done;
+        snap->status = NGX_HC_SNAP_NOT_INIT;
+        return snap;
     }
 
     h = ctx->hash;
     total = zone->shm.size;
     buckets = h->size;
+    snap->size = total;
+    snap->buckets = buckets;
+    snap->generation = ctx->generation;
+
     if (buckets == 0) {
-        p = ngx_slprintf(p, last, "healthcheck shm: bad hash\n");
-        goto done;
+        snap->status = NGX_HC_SNAP_BAD_HASH;
+        return snap;
     }
 
     peer_count = ctx->peer_count;
+    snap->peer_count = peer_count;
 
-    /*
-     * Workers array lives in the same SHM segment.  Validate pointer and
-     * count so a stale zone (module upgrade + reload without zone recreate)
-     * cannot SEGV the report handler.
-     */
     workers = ctx->workers;
     nworkers = ctx->nworkers;
     workers_ok = 0;
@@ -1806,43 +1820,50 @@ ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size,
     }
     free_est = total - used;
 
-    max_peers = peer_count + free_est / NGX_HC_REPORT_PER_PEER;
+    max_peers = (size_t) peer_count + free_est / NGX_HC_REPORT_PER_PEER;
     if (max_peers < (size_t) peer_count) {
         max_peers = (size_t) peer_count;
     }
 
-    p = ngx_slprintf(p, last, "healthcheck shm \"%V\"\n  size=",
-                     &zone->shm.name);
-    p = ngx_hc_report_size(p, last, total);
-    p = ngx_slprintf(p, last, " used~");
-    p = ngx_hc_report_size(p, last, used);
-    p = ngx_slprintf(p, last, " free~");
-    p = ngx_hc_report_size(p, last, free_est);
-    p = ngx_slprintf(p, last,
-                     " peers=%A/~%uz buckets=%ui gen=%A shm_gen=%ui workers=%ui\n",
-                     peer_count, max_peers, buckets,
-                     ctx->generation, shm_generation, nworkers);
+    snap->used = used;
+    snap->free_est = free_est;
+    snap->max_peers = max_peers;
+    snap->nworkers = nworkers;
 
-    if (p >= last) {
-        goto done;
+    if (nworkers > 0) {
+        snap->workers = ngx_pcalloc(pool,
+                                    nworkers * sizeof(ngx_hc_snap_worker_t));
+        if (snap->workers == NULL) {
+            snap->nworkers = 0;
+        }
+    }
+
+    cap = (ngx_uint_t) peer_count;
+    if (cap < 8) {
+        cap = 8;
+    } else {
+        cap += 16;
+    }
+
+    snap->peers = ngx_pcalloc(pool, cap * sizeof(ngx_hc_snap_peer_t));
+    if (snap->peers == NULL) {
+        cap = 0;
     }
 
     if (ctx->timers == NULL) {
-        p = ngx_slprintf(p, last, "healthcheck shm: timers not ready\n");
-        goto done;
+        snap->status = NGX_HC_SNAP_NO_TIMERS;
+        return snap;
     }
 
     ngx_memzero(probing, sizeof(probing));
 
-    peers = 0;
-    /* lock order: hash -> timers (same as all other multi-lock paths) */
+    /* lock order: hash -> timers */
     ngx_shmtx_lock(&h->mutex);
     ngx_shmtx_lock(&ctx->timers->mutex);
 
     r_in_progress = (ngx_int_t) ctx->reconcile_in_progress;
     r_owner = ctx->reconcile_owner;
 
-    /* pass 1: which workers currently own a peer */
     if (workers_ok) {
         for (i = 0; i < buckets; i++) {
             for (node = h->buckets[i]; node; node = node->next) {
@@ -1861,131 +1882,63 @@ ngx_hc_shm_report(ngx_shm_zone_t *zone, u_char *buf, size_t size,
                 }
             }
         }
-    }
 
-    /* worker counters line */
-    if (workers_ok && p < last) {
-        p = ngx_slprintf(p, last, "  ");
-        for (w = 0; w < nworkers; w++) {
-            ngx_atomic_int_t  c, wk;
-            ngx_pid_t         wpid;
-            const char       *tag;
+        if (snap->workers != NULL) {
+            for (w = 0; w < nworkers; w++) {
+                ngx_pid_t  wpid;
 
-            c    = workers[w].checks;
-            wk   = workers[w].walks;
-            wpid = (ngx_pid_t) workers[w].pid;
-
-            tag = "";
-            if (r_in_progress && wpid != 0 && wpid == r_owner) {
-                tag = "[r]";
-            } else if (probing[w]) {
-                tag = "[p]";
-            }
-
-            if (w == 0) {
-                p = ngx_slprintf(p, last, "w%ui:%A/%A%s", w, c, wk, tag);
-            } else {
-                p = ngx_slprintf(p, last, " w%ui:%A/%A%s", w, c, wk, tag);
-            }
-
-            if (p >= last) {
-                break;
+                wpid = (ngx_pid_t) workers[w].pid;
+                snap->workers[w].pid = wpid;
+                snap->workers[w].checks = workers[w].checks;
+                snap->workers[w].walks = workers[w].walks;
+                snap->workers[w].probing = probing[w] ? 1 : 0;
+                snap->workers[w].reconciling =
+                    (r_in_progress && wpid != 0 && wpid == r_owner) ? 1 : 0;
             }
         }
-        if (p < last) {
-            p = ngx_slprintf(p, last, "\n");
-        }
     }
 
-    if (p < last) {
-        p = ngx_slprintf(p, last, "\npeers:\n");
-    }
-
-    if (p >= last) {
-        ngx_shmtx_unlock(&ctx->timers->mutex);
-        ngx_shmtx_unlock(&h->mutex);
-        goto truncated;
-    }
-
-    /* pass 2: peer lines */
     for (i = 0; i < buckets; i++) {
         for (node = h->buckets[i]; node; node = node->next) {
-            ngx_str_t  up;
+            ngx_hc_snap_peer_t  *sp;
 
             peer = node->peer;
             if (peer == NULL) {
                 continue;
             }
 
-            peers++;
+            if (snap->npeers >= cap || snap->peers == NULL) {
+                snap->peers_omitted++;
+                continue;
+            }
 
-            addr_len = 0;
+            sp = &snap->peers[snap->npeers++];
+            sp->addr_len = 0;
             if (node->socklen > 0
                 && node->socklen <= sizeof(struct sockaddr_storage))
             {
-                addr_len = ngx_sock_ntop((struct sockaddr *) &node->sockaddr,
-                                         node->socklen, addr,
-                                         NGX_SOCKADDR_STRLEN, 1);
+                sp->addr_len = ngx_sock_ntop((struct sockaddr *) &node->sockaddr,
+                                             node->socklen, sp->addr,
+                                             NGX_SOCKADDR_STRLEN, 1);
             }
 
-            owner = peer->owner;
-            down  = peer->down;
-            refs  = peer->refs;
-
-            up = node->upstream;
-            if (up.data == NULL) {
-                up.len = 0;
-            }
-
-            if (owner != NGX_INVALID_PID) {
-                p = ngx_slprintf(p, last,
-                                 "  %*s up=%V hc=%ui checking(%P) down=%A refs=%A "
-                                 "int=%M jit=%M f=%ui/%ui p=%ui/%ui\n",
-                                 (int) addr_len, addr,
-                                 &up, peer->hc_id, owner, down, refs,
-                                 peer->interval, peer->jitter,
-                                 peer->fall_count, peer->fails,
-                                 peer->rise_count, peer->passes);
-            } else {
-                p = ngx_slprintf(p, last,
-                                 "  %*s up=%V hc=%ui free down=%A refs=%A "
-                                 "int=%M jit=%M f=%ui/%ui p=%ui/%ui\n",
-                                 (int) addr_len, addr,
-                                 &up, peer->hc_id, down, refs,
-                                 peer->interval, peer->jitter,
-                                 peer->fall_count, peer->fails,
-                                 peer->rise_count, peer->passes);
-            }
-
-            if (p >= last) {
-                ngx_shmtx_unlock(&ctx->timers->mutex);
-                ngx_shmtx_unlock(&h->mutex);
-                goto truncated;
-            }
+            ngx_hc_snap_copy_str(pool, &sp->upstream, &node->upstream);
+            sp->hc_id = peer->hc_id;
+            sp->owner = peer->owner;
+            sp->down = peer->down;
+            sp->refs = peer->refs;
+            sp->interval = peer->interval;
+            sp->jitter = peer->jitter;
+            sp->fall_count = peer->fall_count;
+            sp->fails = peer->fails;
+            sp->rise_count = peer->rise_count;
+            sp->passes = peer->passes;
         }
     }
 
     ngx_shmtx_unlock(&ctx->timers->mutex);
     ngx_shmtx_unlock(&h->mutex);
 
-    if (peers == 0 && p < last) {
-        p = ngx_slprintf(p, last, "  (none)\n");
-    }
-
-    goto done;
-
-truncated:
-    if (size > 20) {
-        p = ngx_slprintf(last - 18, last, "\n... truncated\n");
-    }
-
-done:
-    if (size > 0) {
-        if (p >= last) {
-            p = last - 1;
-        }
-        *p = '\0';
-    }
-
-    return (size_t) (p - buf);
+    snap->status = NGX_HC_SNAP_OK;
+    return snap;
 }
