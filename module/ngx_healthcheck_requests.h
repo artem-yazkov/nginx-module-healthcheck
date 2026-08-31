@@ -15,6 +15,7 @@ typedef struct ngx_healthcheck_reqmng_info_s {
 
     ngx_healthcheck_reqmng_t *reqmng;
     ngx_int_t                 result;
+    ngx_msec_t                rt_msec;      /* NGX_HC_RT_NONE if not measured */
 
     void                     *u_data_ctx;
     void                     *u_data_pool;

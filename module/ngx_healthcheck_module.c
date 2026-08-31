@@ -110,7 +110,7 @@ ngx_http_reqmng_on_complete(ngx_healthcheck_reqmng_info_t *info)
     ngx_log_debug(NGX_LOG_DEBUG_HTTP, ngx_cycle->log, 0,
                   "ngx_http_reqmng_on_complete:: result: %i", info->result);
     ngx_hc_check_finished(info->u_data_ctx, info->u_data_pool, info->u_data,
-                          info->result == NGX_OK);
+                          info->result == NGX_OK, info->rt_msec);
 }
 
 static void
@@ -135,7 +135,7 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 
     hmc = ngx_http_cycle_get_module_main_conf(ngx_cycle, ngx_http_healthcheck_module);
     if (hmc == NULL) {
-        ngx_hc_check_finished(ctx, pool, value, 0);
+        ngx_hc_check_finished(ctx, pool, value, 0, NGX_HC_RT_NONE);
         return;
     }
 
@@ -145,7 +145,7 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
     if (uname == NULL) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "http on_healthcheck: peer has no upstream name");
-        ngx_hc_check_finished(ctx, pool, value, 0);
+        ngx_hc_check_finished(ctx, pool, value, 0, NGX_HC_RT_NONE);
         return;
     }
 
@@ -153,7 +153,7 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
     if (healthchecks == NULL || healthchecks->nelts == 0) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "http on_healthcheck: no HC config for upstream \"%V\"", uname);
-        ngx_hc_check_finished(ctx, pool, value, 0);
+        ngx_hc_check_finished(ctx, pool, value, 0, NGX_HC_RT_NONE);
         return;
     }
 
@@ -175,7 +175,7 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "http on_healthcheck: no HC id=%ui for upstream \"%V\"",
                       value->hc_id, uname);
-        ngx_hc_check_finished(ctx, pool, value, 0);
+        ngx_hc_check_finished(ctx, pool, value, 0, NGX_HC_RT_NONE);
         return;
     }
 
@@ -203,7 +203,7 @@ ngx_http_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
         rc = ngx_healthcheck_reqmng_sent(&reqmng, &request);
         if (rc != NGX_OK) {
             /* probe failed to start -> still must drop the claim ref */
-            ngx_hc_check_finished(ctx, pool, value, 0);
+            ngx_hc_check_finished(ctx, pool, value, 0, NGX_HC_RT_NONE);
         }
     }
 }
@@ -237,6 +237,7 @@ typedef struct {
     ngx_hc_peer_t     *peer;
     ngx_uint_t         zone_epoch;
     ngx_uint_t        *zone_epoch_slot;
+    ngx_msec_t         rt_start;
 } ngx_hc_stress_probe_t;
 
 
@@ -254,7 +255,13 @@ ngx_hc_stress_probe_handler(ngx_event_t *ev)
     }
 
     /* always report success: the goal is SHM path load, not rise/fall logic */
-    ngx_hc_check_finished(p->ctx, p->pool, p->peer, 1);
+    {
+        ngx_msec_t  now = ngx_current_msec;
+        ngx_msec_t  rt;
+
+        rt = (now >= p->rt_start) ? (now - p->rt_start) : 0;
+        ngx_hc_check_finished(p->ctx, p->pool, p->peer, 1, rt);
+    }
     ngx_free(p);
 }
 
@@ -356,7 +363,7 @@ ngx_hc_stress_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
     p = ngx_calloc(sizeof(ngx_hc_stress_probe_t), ngx_cycle->log);
     if (p == NULL) {
         /* probe failed to start: still must drop the claim ref */
-        ngx_hc_check_finished(ctx, pool, value, 0);
+        ngx_hc_check_finished(ctx, pool, value, 0, NGX_HC_RT_NONE);
         return;
     }
 
@@ -369,6 +376,7 @@ ngx_hc_stress_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
     p->ev.handler = ngx_hc_stress_probe_handler;
     p->ev.data    = p;
     p->ev.log     = ngx_cycle->log;
+    p->rt_start   = ngx_current_msec;
 
     ngx_add_timer(&p->ev, delay);
 }
@@ -606,7 +614,7 @@ ngx_stream_reqmng_on_complete(ngx_healthcheck_reqmng_info_t *info)
     ngx_log_debug(NGX_LOG_DEBUG_STREAM, ngx_cycle->log, 0,
                   "ngx_stream_reqmng_on_complete:: result: %i", info->result);
     ngx_hc_check_finished(info->u_data_ctx, info->u_data_pool, info->u_data,
-                          info->result == NGX_OK);
+                          info->result == NGX_OK, info->rt_msec);
 }
 
 static void
@@ -631,7 +639,7 @@ ngx_stream_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 
     hmc = ngx_stream_cycle_get_module_main_conf(ngx_cycle, ngx_stream_healthcheck_module);
     if (hmc == NULL) {
-        ngx_hc_check_finished(ctx, pool, value, 0);
+        ngx_hc_check_finished(ctx, pool, value, 0, NGX_HC_RT_NONE);
         return;
     }
 
@@ -639,7 +647,7 @@ ngx_stream_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
     if (uname == NULL) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "stream on_healthcheck: peer has no upstream name");
-        ngx_hc_check_finished(ctx, pool, value, 0);
+        ngx_hc_check_finished(ctx, pool, value, 0, NGX_HC_RT_NONE);
         return;
     }
 
@@ -647,7 +655,7 @@ ngx_stream_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
     if (healthchecks == NULL || healthchecks->nelts == 0) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "stream on_healthcheck: no HC config for upstream \"%V\"", uname);
-        ngx_hc_check_finished(ctx, pool, value, 0);
+        ngx_hc_check_finished(ctx, pool, value, 0, NGX_HC_RT_NONE);
         return;
     }
 
@@ -669,7 +677,7 @@ ngx_stream_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "stream on_healthcheck: no HC id=%ui for upstream \"%V\"",
                       value->hc_id, uname);
-        ngx_hc_check_finished(ctx, pool, value, 0);
+        ngx_hc_check_finished(ctx, pool, value, 0, NGX_HC_RT_NONE);
         return;
     }
 
@@ -696,7 +704,7 @@ ngx_stream_shm_on_healthcheck(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
 
         rc = ngx_healthcheck_reqmng_sent(&reqmng, &request);
         if (rc != NGX_OK) {
-            ngx_hc_check_finished(ctx, pool, value, 0);
+            ngx_hc_check_finished(ctx, pool, value, 0, NGX_HC_RT_NONE);
         }
     }
 }

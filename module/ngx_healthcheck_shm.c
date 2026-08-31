@@ -348,6 +348,7 @@ ngx_hc_hash_insert(ngx_hc_hash_t *h, ngx_slab_pool_t *pool,
     value->hash_node = node;
     value->upstream = NULL;   /* never store process-local pointers in shm */
     value->create_time = ngx_current_msec;
+    value->last_rt = NGX_HC_RT_NONE;
     value->stale_detected = 0;
 
     node->peer = value;
@@ -1377,7 +1378,8 @@ ngx_hc_peer_apply_config(ngx_hc_peer_t *value, ngx_hc_peer_ref_t *peer_ref)
  * Otherwise the current down state is left unchanged.
  */
 static void
-ngx_hc_peer_apply_result(ngx_hc_peer_t *value, ngx_int_t ok, ngx_msec_t now)
+ngx_hc_peer_apply_result(ngx_hc_peer_t *value, ngx_int_t ok, ngx_msec_t now,
+                         ngx_msec_t rt)
 {
     ngx_uint_t    passes = value->passes ? value->passes : 1;
     ngx_uint_t    fails  = value->fails  ? value->fails  : 1;
@@ -1408,6 +1410,9 @@ ngx_hc_peer_apply_result(ngx_hc_peer_t *value, ngx_int_t ok, ngx_msec_t now)
     }
 
     value->access_time = now;
+    if (rt != NGX_HC_RT_NONE) {
+        value->last_rt = rt;
+    }
     value->owner = NGX_INVALID_PID;
     value->owner_time = now;
 
@@ -1445,7 +1450,7 @@ ngx_hc_peer_apply_result(ngx_hc_peer_t *value, ngx_int_t ok, ngx_msec_t now)
  */
 void
 ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
-                      ngx_hc_peer_t *value, ngx_int_t ok)
+                      ngx_hc_peer_t *value, ngx_int_t ok, ngx_msec_t rt)
 {
     ngx_msec_t  now;
 
@@ -1481,7 +1486,7 @@ ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx, ngx_slab_pool_t *pool,
         return;
     }
 
-    ngx_hc_peer_apply_result(value, ok, now);
+    ngx_hc_peer_apply_result(value, ok, now, rt);
 
     /*
      * Only requeue if the peer still belongs to the current generation.
@@ -1929,6 +1934,7 @@ ngx_hc_shm_snapshot(ngx_pool_t *pool, ngx_shm_zone_t *zone,
             sp->refs = peer->refs;
             sp->interval = peer->interval;
             sp->jitter = peer->jitter;
+            sp->last_rt = peer->last_rt;
             sp->fall_count = peer->fall_count;
             sp->fails = peer->fails;
             sp->rise_count = peer->rise_count;

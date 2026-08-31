@@ -132,7 +132,7 @@ ngx_hc_format_text(ngx_hc_shm_snapshot_t *snap, u_char *buf, size_t size)
         if (sp->owner != NGX_INVALID_PID) {
             p = ngx_slprintf(p, last,
                              "  %*s up=%V hc=%ui checking(%P) down=%A refs=%A "
-                             "int=%M jit=%M f=%ui/%ui p=%ui/%ui\n",
+                             "int=%M jit=%M f=%ui/%ui p=%ui/%ui",
                              (int) sp->addr_len, sp->addr,
                              &up, sp->hc_id, sp->owner, sp->down, sp->refs,
                              sp->interval, sp->jitter,
@@ -141,12 +141,18 @@ ngx_hc_format_text(ngx_hc_shm_snapshot_t *snap, u_char *buf, size_t size)
         } else {
             p = ngx_slprintf(p, last,
                              "  %*s up=%V hc=%ui free down=%A refs=%A "
-                             "int=%M jit=%M f=%ui/%ui p=%ui/%ui\n",
+                             "int=%M jit=%M f=%ui/%ui p=%ui/%ui",
                              (int) sp->addr_len, sp->addr,
                              &up, sp->hc_id, sp->down, sp->refs,
                              sp->interval, sp->jitter,
                              sp->fall_count, sp->fails,
                              sp->rise_count, sp->passes);
+        }
+
+        if (sp->last_rt == NGX_HC_RT_NONE) {
+            p = ngx_slprintf(p, last, " rt=-\n");
+        } else {
+            p = ngx_slprintf(p, last, " rt=%M\n", sp->last_rt);
         }
 
         if (p >= last) {
@@ -472,6 +478,28 @@ ngx_hc_format_prom(ngx_hc_shm_snapshot_t *snap, u_char *buf, size_t size)
         "Pass threshold",
         "nginx_healthcheck_peer_passes",
         sp->passes, "%ui");
+
+    p = ngx_slprintf(p, last,
+                     "# HELP nginx_healthcheck_peer_rt_milliseconds "
+                     "Milliseconds from request generation to response "
+                     "completion on the last finished probe\n"
+                     "# TYPE nginx_healthcheck_peer_rt_milliseconds gauge\n");
+    for (i = 0; i < snap->npeers; i++) {
+        save = p;
+        sp = &snap->peers[i];
+        if (sp->last_rt == NGX_HC_RT_NONE) {
+            continue;
+        }
+        p = ngx_slprintf(p, last, "nginx_healthcheck_peer_rt_milliseconds");
+        p = ngx_hc_prom_peer_labels(p, last, snap, sp);
+        p = ngx_slprintf(p, last, " %M\n", sp->last_rt);
+        if (p >= last) {
+            p = save;
+            omitted += snap->npeers - i;
+            truncated = 1;
+            goto peers_done;
+        }
+    }
 
 #undef NGX_HC_PROM_PEER_METRIC
 

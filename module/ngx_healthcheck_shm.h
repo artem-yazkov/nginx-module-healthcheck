@@ -18,6 +18,7 @@ typedef struct ngx_hc_peer_s {
     ngx_uint_t               rise_count;    /* consecutive successful probes */
     ngx_uint_t               fall_count;    /* consecutive failed probes */
     ngx_msec_t               access_time;
+    ngx_msec_t               last_rt;       /* last probe RT, NGX_HC_RT_NONE if none */
 
     ngx_pid_t                owner;
     ngx_msec_t               owner_time;
@@ -162,6 +163,7 @@ typedef struct {
     ngx_atomic_int_t  refs;
     ngx_msec_t        interval;
     ngx_msec_t        jitter;
+    ngx_msec_t        last_rt;      /* NGX_HC_RT_NONE if no completed probe */
     ngx_uint_t        fall_count;
     ngx_uint_t        fails;
     ngx_uint_t        rise_count;
@@ -277,7 +279,11 @@ ngx_str_t       *ngx_hc_peer_upstream_name(ngx_hc_peer_t *peer);
 void             ngx_hc_check_finished(ngx_hc_shm_ctx_t *ctx,
                                        ngx_slab_pool_t  *pool,
                                        ngx_hc_peer_t    *peer,
-                                       ngx_int_t         ok);
+                                       ngx_int_t         ok,
+                                       ngx_msec_t        rt);
+
+/* last_rt sentinel: no completed probe yet / do not update last_rt */
+#define NGX_HC_RT_NONE  ((ngx_msec_t) -1)
 
 /*
  * NGX_HC_CHECK_TIMEOUT must be >= the longest possible probe

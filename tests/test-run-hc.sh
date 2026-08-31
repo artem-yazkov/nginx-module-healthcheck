@@ -1215,21 +1215,28 @@ else
 fi
 
 # P02: default text vs explicit text vs prometheus
-p02_def=$(curl -s --max-time 3 "$TEXT_URL" 2>/dev/null || true)
-p02_txt=$(curl -s --max-time 3 "$PROM_TEXT_URL" 2>/dev/null || true)
-p02_prom=$(prom_body)
-if echo "$p02_def" | grep -q 'healthcheck shm' && echo "$p02_def" | grep -q 'peers:'; then
+P02_TEXT_FILE="${NGINX_PREFIX}/hc-report-http-text.log"
+P02_PROM_FILE="${NGINX_PREFIX}/hc-report-http-prometheus.log"
+curl -s --max-time 3 "$TEXT_URL" >"$P02_TEXT_FILE" 2>/dev/null || true
+curl -s --max-time 3 "$PROM_TEXT_URL" >"${NGINX_PREFIX}/hc-report-http-text-explicit.log" 2>/dev/null || true
+curl -s --max-time 3 "$PROM_URL" >"$P02_PROM_FILE" 2>/dev/null || true
+p02_def=$(cat "$P02_TEXT_FILE" 2>/dev/null || true)
+p02_txt=$(cat "${NGINX_PREFIX}/hc-report-http-text-explicit.log" 2>/dev/null || true)
+p02_prom=$(cat "$P02_PROM_FILE" 2>/dev/null || true)
+if grep -q 'healthcheck shm "' "$P02_TEXT_FILE" && grep -q 'peers:' "$P02_TEXT_FILE"; then
     log_ok "P02 /hc-report is text"
 else
     log_fail "P02 /hc-report missing text markers"
 fi
-if echo "$p02_txt" | grep -q 'healthcheck shm' && echo "$p02_txt" | grep -q 'peers:'; then
+if grep -q 'healthcheck shm "' "${NGINX_PREFIX}/hc-report-http-text-explicit.log" \
+   && grep -q 'peers:' "${NGINX_PREFIX}/hc-report-http-text-explicit.log"; then
     log_ok "P02 /hc-report-text is text"
 else
     log_fail "P02 /hc-report-text missing text markers"
 fi
-if ! echo "$p02_prom" | grep -q 'healthcheck shm' \
-   && echo "$p02_prom" | grep -q '# TYPE nginx_healthcheck_peer_down gauge'; then
+if ! grep -qE '^healthcheck shm' "$P02_PROM_FILE" \
+   && grep -qF '# TYPE nginx_healthcheck_peers gauge' "$P02_PROM_FILE" \
+   && grep -qF '# TYPE nginx_healthcheck_peer_down gauge' "$P02_PROM_FILE"; then
     log_ok "P02 /hc-metrics is prometheus"
 else
     log_fail "P02 /hc-metrics is not prometheus exposition"
@@ -1264,6 +1271,24 @@ else
     log_fail "P03 parity mismatch text='$p03_text' pdown=$p03_pdown/$p03_tdown pint=$p03_pint/$p03_tint pchk=$p03_pchk/$p03_tchk ppid=$p03_ppid/$p03_tpid peers=$p03_pn/$p03_n"
 fi
 
+# P12: text last-probe RT on a peer that has finished checks
+p12_trt=$(echo "$p03_text" | grep -oE 'rt=[0-9]+' | head -n1 | cut -d= -f2 || true)
+if [[ "$p12_trt" =~ ^[0-9]+$ ]]; then
+    log_ok "P12 text rt=$p12_trt on u_x06:18156 hc=0"
+else
+    log_fail "P12 expected numeric rt= on text line, got '$p03_text'"
+fi
+
+# P13: prom RT matches text
+p13_prt=$(prom_val "$p02_prom" nginx_healthcheck_peer_rt_milliseconds \
+          'upstream="u_x06"' 'peer="127.0.0.1:18156"' 'hc_id="0"')
+if prom_has_type "$p02_prom" nginx_healthcheck_peer_rt_milliseconds gauge \
+   && [[ "$p13_prt" == "$p12_trt" && -n "$p12_trt" ]]; then
+    log_ok "P13 prom rt_milliseconds=$p13_prt matches text"
+else
+    log_fail "P13 rt mismatch prom=$p13_prt text=$p12_trt"
+fi
+
 # P04: multi-HC hc_id on :18151 (X01 / u_x01)
 p04_0=$(prom_val "$p02_prom" nginx_healthcheck_peer_down 'peer="127.0.0.1:18151"' 'hc_id="0"')
 p04_1=$(prom_val "$p02_prom" nginx_healthcheck_peer_down 'peer="127.0.0.1:18151"' 'hc_id="1"')
@@ -1281,7 +1306,7 @@ for m in nginx_healthcheck_shm_size_bytes nginx_healthcheck_shm_used_bytes \
          nginx_healthcheck_peers_capacity nginx_healthcheck_hash_buckets \
          nginx_healthcheck_generation nginx_healthcheck_shm_generation \
          nginx_healthcheck_workers; do
-    if ! echo "$p02_prom" | grep -qE "^${m}\\{"; then
+    if ! grep -qF "${m}{" "$P02_PROM_FILE"; then
         p05_ok=0
         log_fail "P05 missing metric $m"
     fi

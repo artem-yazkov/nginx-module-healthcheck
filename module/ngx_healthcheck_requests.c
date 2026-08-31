@@ -31,6 +31,8 @@ struct ngx_healthcheck_reqmng_s {
     ngx_msec_t                            tmout_conn;
     ngx_msec_t                            tmout_write;
     ngx_msec_t                            tmout_read;
+    ngx_msec_t                            rt_start;
+    unsigned                              rt_armed:1;
 
     ngx_int_t                             result;
     req_complete_fn                       on_complete;
@@ -1334,6 +1336,12 @@ _reqmng_on_complete(reqmng_ctx_t *ctx)
     info.conn_name   = &ctx->conn_name;
     info.reqmng      = ctx;
     info.result      = ctx->result;
+    info.rt_msec     = NGX_HC_RT_NONE;
+    if (ctx->rt_armed) {
+        ngx_msec_t  now = ngx_current_msec;
+
+        info.rt_msec = (now >= ctx->rt_start) ? (now - ctx->rt_start) : 0;
+    }
     info.u_data_ctx  = ctx->u_data_ctx;
     info.u_data_pool = ctx->u_data_pool;
     info.u_data      = ctx->u_data;
@@ -2133,6 +2141,9 @@ ngx_healthcheck_reqmng_sent(ngx_healthcheck_reqmng_t **reqmng,
             goto failed;
         }
     }
+
+    ctx->rt_start = ngx_current_msec;
+    ctx->rt_armed = 1;
 
     if (_req_http_ka_enabled(ctx) && _req_ka_reuse(ctx) == NGX_OK) {
         return NGX_OK;
