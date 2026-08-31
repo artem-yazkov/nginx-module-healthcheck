@@ -1389,10 +1389,14 @@ else
 fi
 
 # P10: two locations on one server stay distinct
-p10_t=$(curl -s --max-time 3 "$TEXT_URL" 2>/dev/null || true)
-p10_p=$(prom_body)
-if echo "$p10_t" | grep -q 'healthcheck shm' \
-   && echo "$p10_p" | grep -q '# TYPE nginx_healthcheck_peer_down gauge'; then
+P10_TEXT="${NGINX_PREFIX}/hc-report-p10-text.log"
+P10_PROM="${NGINX_PREFIX}/hc-report-p10-prometheus.log"
+curl -s --max-time 3 "$TEXT_URL" >"$P10_TEXT" 2>/dev/null || true
+curl -s --max-time 3 "$PROM_URL" >"$P10_PROM" 2>/dev/null || true
+if grep -qE '^healthcheck shm' "$P10_TEXT" \
+   && ! grep -qF '# TYPE nginx_healthcheck_peers gauge' "$P10_TEXT" \
+   && grep -qF '# TYPE nginx_healthcheck_peers gauge' "$P10_PROM" \
+   && ! grep -qE '^healthcheck shm' "$P10_PROM"; then
     log_ok "P10 /hc-report and /hc-metrics stay distinct"
 else
     log_fail "P10 locations clobbered each other"
