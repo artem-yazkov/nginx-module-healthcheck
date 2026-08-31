@@ -18,7 +18,7 @@
 - **Гибкая настройка расписания и порогов**:
 
   - `interval` - период между проверками
-  - `jitter` - случайная добавка к интервалу (для размазывания нагрузки)
+  - `jitter` - опциональная случайная добавка к interval (0 = ровный interval, как Plus)
   - `timeout` - единый таймаут probe на connect / write / read (по умолчанию `5s`)
   - `fails` - сколько подряд неудачных проверок нужно, чтобы пометить peer down
   - `passes` - сколько подряд успешных проверок нужно, чтобы вернуть peer в up
@@ -28,13 +28,13 @@
 
 - **Блоки** `match` - декларативное описание критериев успешности ответа:
 
-  - HTTP: `status` (коды/диапазоны, отрицание), `header` (наличие/отсутствие, = / != / \~ / !\~), `body` (= / != / \~ / !\~)
+  - HTTP: `status` (коды/диапазоны, отрицание), `header` (наличие/отсутствие, = / != / \~ / !\~; отсутствие для =/!=/~/!~ = fail), `body` (= / != / \~ / !\~)
   - STREAM: `send` (что отправить) + один или несколько `expect` (= / != / \~ / !\~)
-  - STREAM **без** `match`: pure TCP/TLS - success после connect; pure UDP - минимальный probe, любой ответ -> UP
+  - STREAM **без** `match`: pure TCP/TLS - success после connect; pure UDP - probe `"nginx health check"`, любой ответ -> UP
 
-- **Один `health_check` на upstream** - если для одного upstream указано несколько директив, используется только **первая**; последующие игнорируются с предупреждением в error log.
+- **Несколько `health_check` на один upstream** - как в NGINX Plus: все директивы активны (в том числе в одном `location`/`server`). Peer DOWN, если не прошла хотя бы одна проверка. Полные дубликаты на тот же upstream - ошибка конфигурации.
 
-- **Отчёт о состоянии** (`health_check_report`) - компактный текстовый дамп SHM-зоны: размер, peers, generation, per-worker counters (checks/walks) и активность `[p]`/`[r]`, список peer'ов.
+- **Отчёт о состоянии** (`health_check_report [text|prometheus]`) - дамп того же снимка SHM-зоны в двух форматах: компактный text (диагностика, stress) и Prometheus exposition 0.0.4. В снимке: размер зоны, peers, generation, per-worker counters (checks/walks) и активность `[p]`/`[r]`, список peer'ов, `rt` последнего probe.
 
 - **Безопасная модель ownership и ссылок** - probe'ы берут ownership peer'а, используют reference counting; peer никогда не освобождается, пока refs > 0.
 
@@ -87,7 +87,7 @@ stream {
 - STREAM - `server`
 
 **Синтаксис (HTTP):**\
-`health_check type=... [interval=...] [jitter=...] [timeout=...] [fails=...] [passes=...] [mandatory] [port=...] [uri=...] [match=имя];`
+`health_check type=... [interval=...] [jitter=...] [timeout=...] [fails=...] [passes=...] [mandatory] [port=...] [uri=...] [keepalive_time=...] [match=имя];`
 
 **Синтаксис (STREAM):**\
 `health_check type=... upstream=имя [interval=...] [jitter=...] [timeout=...] [fails=...] [passes=...] [mandatory] [port=...] [match=имя];`
@@ -100,19 +100,20 @@ stream {
 | --- | --- | --- | --- |
 | `type` | Протокол проверки | **обязательный** | HTTP: `http` / `https` / `grpc` / `grpcs`<br>STREAM: `tcp` / `tls` / `udp` |
 | `interval` | Интервал между проверками | `5s` | Поддерживается синтаксис времени nginx (`1s`, `500ms`, `2m` ...) |
-| `jitter` | Случайная добавка к `interval` | `0` | Уменьшает синхронизацию проверок между peer'ами/worker'ами |
+| `jitter` | Случайная добавка к `interval` | `0` | При `>0`: next = interval + U[0, jitter]. При `0` (как Plus): ровный interval |
 | `timeout` | Таймаут одной probe-фазы (connect, write и read) | `5s` | Одно значение на все фазы; синтаксис времени nginx |
 | `fails` | Число подряд неудачных проверок -> peer **down** | `1` |  |
 | `passes` | Число подряд успешных проверок -> peer **up** | `1` |  |
 | `mandatory` | Флаг (без значения) | отсутствует | Новый peer стартует в состоянии **down** |
 | `port` | Порт, на который идёт probe | порт peer'а из upstream | Позволяет проверять отдельный health-порт |
-| `match` | Имя блока `match` | - | Если не указан: HTTP/HTTPS - 2xx/3xx; gRPC - SERVING; STREAM TCP/TLS - pure connect; STREAM UDP - minimal probe + any reply |
+| `match` | Имя блока `match` | - | Если не указан: HTTP/HTTPS - 2xx/3xx; gRPC - SERVING; STREAM TCP/TLS - pure connect; STREAM UDP - `"nginx health check"` + any reply |
 
 #### Параметры только HTTP
 
 | Параметр | Описание | По умолчанию |
 | --- | --- | --- |
 | `uri` | Путь HTTP-запроса проверки | `/` |
+| `keepalive_time` | Макс. возраст TCP/TLS-соединения проверки (`http`/`https`). Нет параметра = выкл. Успешный ответ с `Content-Length` паркует fd; следующая проба переиспользует его | выкл. |
 
 #### Параметры только STREAM
 
@@ -124,12 +125,12 @@ stream {
 
 - В HTTP директива ставится в `location`, в котором есть `proxy_pass` на именованный upstream. Модуль находит этот upstream и подписывается на его peer'ы.
 - В STREAM директива ставится в `server` и **обязательно** указывает `upstream=...`.
-- На один upstream допускается фактически **один** `health_check`: при нескольких директивах для того же upstream используется только первая, остальные пишут `WARN` в error log и игнорируются.
+- На один upstream можно указать несколько `health_check` (в одном location/server или в разных). Каждая проверка имеет собственное расписание и пороги. Peer недоступен для трафика, если любая из проверок в DOWN.
 
 **Pure TCP/TLS / UDP (STREAM без `match`):**
 
 - `tcp` / `tls`: success сразу после handshake. Данные не отправляются.
-- `udp`: отправляется минимальный probe (`"HC"`). Любой ответ в пределах `timeout` -> UP; тишина -> DOWN.
+- `udp`: отправляется probe `"nginx health check"`. Любой ответ в пределах `timeout` -> UP; тишина -> DOWN.
   (UDP не имеет handshake, поэтому pure-UDP без обмена данными был бы бессмысленным.)
 
 **Примеры:**
@@ -191,13 +192,17 @@ server {
 
 `header Имя;` - заголовок должен присутствовать\
 `header ! Имя;` - заголовок должен отсутствовать\
-`header Имя = значение;` - точное равенство\
-`header Имя != значение;` - неравенство\
-`header Имя ~ regex;` - регулярное выражение (case-insensitive)\
-`header Имя !~ regex;` - regex не должен совпадать
+`header Имя = значение;` - заголовок должен присутствовать и значение равно (сравнение case-sensitive)\
+`header Имя != значение;` - заголовок должен присутствовать и значение не равно (case-sensitive)\
+`header Имя ~ regex;` - заголовок должен присутствовать и значение совпадает с regex (case-insensitive)\
+`header Имя !~ regex;` - заголовок должен присутствовать и значение не совпадает с regex
 
-`body = "строка";`\
-`body != "строка";`\
+Как в NGINX Plus: для `=`, `!=`, `~`, `!~` и `header Имя;` отсутствие заголовка - провал проверки. Успех при отсутствии только у `header ! Имя;`.
+
+Имя заголовка и значения в `=` / `!=` сравниваются case-sensitive (`ngx_healthcheck_strcmp_str`). Regex (`~` / `!~`) по-прежнему case-insensitive.
+
+`body = "строка";` - точное равенство (case-sensitive)\
+`body != "строка";` - неравенство (case-sensitive)\
 `body ~ regex;`\
 `body !~ regex;`
 
@@ -215,14 +220,20 @@ match m_healthy {
 
 #### STREAM-блок `match`
 
-`send "данные";` - что отправить peer'у (если `match` задан и нужен обмен данными).
+`send "данные";` - что отправить peer'у. Если не задан, ничего не шлётся (сервер может говорить первым).
 
-`expect = "строка";`\
-`expect != "строка";`\
+`expect = "строка";` - точное равенство всего ответа (case-sensitive)\
+`expect != "строка";` - неравенство (case-sensitive)\
 `expect ~ regex;`\
 `expect !~ regex;`
 
 Можно указать несколько `expect` - все должны выполниться.
+
+Комбинации как в NGINX Plus:
+- нет `send`, нет `expect` (или нет `match`) - TCP/TLS connect-only; UDP - дефолтный probe `"nginx health check"`
+- есть `send`, нет `expect` - отправили, на тело ответа не смотрим
+- нет `send`, есть `expect` - ничего не шлём, проверяем то, что прислал сервер
+- есть оба - `send`, затем `expect`
 
 Если `health_check` **без** `match`, блок не нужен: pure TCP/TLS connect-only или pure UDP probe (см. выше).
 
@@ -244,18 +255,36 @@ match m_tcp_ok {
 * HTTP - `location`
 * STREAM - `server`
 
-**Синтаксис:** `health_check_report;`
+**Синтаксис:** `health_check_report [text|prometheus];`
 
-Параметров нет.
+Без аргумента — `text`. Два location на одном `server` могут отдавать разные форматы.
 
-Включает в данном location/server обработчик, который отдаёт **компактный** текстовый отчёт о содержимом SHM-зоны healthcheck.
+Включает в данном location/server обработчик дампа SHM-зоны healthcheck.
 
-Отчёт предназначен для диагностики и мониторинга (в т.ч. stress-режима).
+- `text` — компактный человекочитаемый отчёт (диагностика, stress). Буфер ответа ~64 KiB, хвост может обрезаться (`... truncated`).
+- `prometheus` — Prometheus exposition format 0.0.4, те же поля снимка. HTTP `Content-Type: text/plain; version=0.0.4; charset=utf-8`. Буфер до ~1 MiB; если peer-серии не влезли, в конце `report_truncated=1` и `report_peers_omitted`.
+
+Обработчик не открывает listen и не задаёт URI: порт берётся из `listen` блока `server`, путь — из `location`.
+
+**HTTP-статусы (только HTTP-контекст):**
+
+| Ситуация | text | prometheus |
+|---|---|---|
+| GET / HEAD, зона жива | 200 | 200 |
+| POST и прочие методы | 405 | 405 |
+| зона не сконфигурирована / не инициализирована | 404 | 404 |
+| зона повреждена (bad hash / нет timers) | 200 + diagnostic | 500 |
+| зона пустая | 200, шапка и `(none)` | 200, валидный scrape, `peers 0` |
+
+STREAM-контекст статус-кодов не имеет: тело пишется сразу после accept. Если зона сломана, prometheus на STREAM откатывается в text-диагностику, чтобы не отдать обрезанный exposition.
 
 **Пример конфигурации (HTTP):**
 ```nginx
 location /hc-status {
     health_check_report;
+}
+location /hc-metrics {
+    health_check_report prometheus;
 }
 ```
 
@@ -265,6 +294,10 @@ server {
     listen 127.0.0.1:19000;
     health_check_report;
 }
+server {
+    listen 127.0.0.1:19001;
+    health_check_report prometheus;
+}
 ```
 
 #### Примеры запросов
@@ -272,11 +305,13 @@ server {
 HTTP:
 ```bash
 curl http://127.0.0.1/hc-status
+curl http://127.0.0.1/hc-metrics
 ```
 
 STREAM:
 ```bash
 nc 127.0.0.1 19000
+nc 127.0.0.1 19001
 # отчёт приходит сразу после TCP-connect
 ```
 
@@ -288,9 +323,9 @@ healthcheck shm "http_healthcheck_zone"
   w0:1842/12[p] w1:1799/12[r] w2:1811/11 w3:1805/12[p]
 
 peers:
-  127.0.0.1:18101 up=u_h01 free down=0 refs=1 int=1000 jit=0 f=0/1 p=1/1
-  127.0.0.1:18102 up=u_h02 checking(12345) down=1 refs=2 int=1000 jit=0 f=1/1 p=0/1
-  127.0.0.1:18211 up=u_p01 free down=0 refs=1 int=2000 jit=500 f=0/3 p=2/2
+  127.0.0.1:18101 up=u_h01 hc=0 free down=0 refs=1 int=1000 jit=0 f=0/1 p=1/1 rt=12
+  127.0.0.1:18102 up=u_h02 hc=0 checking(12345) down=1 refs=2 int=1000 jit=0 f=1/1 p=0/1 rt=23
+  127.0.0.1:18211 up=u_p01 hc=1 free down=0 refs=1 int=2000 jit=500 f=0/3 p=2/2 rt=-
   ...
 ```
 
@@ -314,12 +349,60 @@ peers:
 | Поле | Описание |
 |------|----------|
 | `up=` | имя upstream |
+| `hc=` | индекс `health_check` на этом upstream (`hc_id`, с нуля) |
 | `free` / `checking(PID)` | свободен или проверяется worker'ом с данным PID |
 | `down=0\|1` | 0 = up, 1 = down |
 | `refs` | число активных strong-ссылок |
 | `int` / `jit` | interval / jitter (msec) |
 | `f=cur/thr` | consecutive fails / порог `fails` |
 | `p=cur/thr` | consecutive passes / порог `passes` |
+| `rt=` | msec последнего **завершённого** probe: от сборки запроса (в т.ч. пустого у connect-only) до полного ответа или ошибки. `-` если ни один probe ещё не завершился. Не обновляется, если probe не стартовал. Пока probe в полёте — предыдущий sample |
+
+#### Prometheus
+
+Те же поля снимка, имена метрик стабильны. Label'ы зоны: `zone`. Label'ы peer: `zone`, `upstream`, `peer`, `hc_id`. Label'ы worker: `zone`, `worker`.
+
+Пример (фрагмент):
+
+```
+# HELP nginx_healthcheck_peers Number of peer objects in the zone
+# TYPE nginx_healthcheck_peers gauge
+nginx_healthcheck_peers{zone="http_healthcheck_zone"} 3
+# TYPE nginx_healthcheck_peer_down gauge
+nginx_healthcheck_peer_down{zone="http_healthcheck_zone",upstream="u_h01",peer="127.0.0.1:18101",hc_id="0"} 0
+# TYPE nginx_healthcheck_peer_rt_milliseconds gauge
+nginx_healthcheck_peer_rt_milliseconds{zone="http_healthcheck_zone",upstream="u_h01",peer="127.0.0.1:18101",hc_id="0"} 12
+```
+
+| Метрика | Тип | Что это в text |
+|---|---|---|
+| `nginx_healthcheck_shm_size_bytes` | gauge | `size` (байты, не `4m`) |
+| `nginx_healthcheck_shm_used_bytes` | gauge | `used~` |
+| `nginx_healthcheck_shm_free_bytes` | gauge | `free~` |
+| `nginx_healthcheck_peers` | gauge | `peers=N` |
+| `nginx_healthcheck_peers_capacity` | gauge | `~M` |
+| `nginx_healthcheck_hash_buckets` | gauge | `buckets` |
+| `nginx_healthcheck_generation` | gauge | `gen` |
+| `nginx_healthcheck_shm_generation` | gauge | `shm_gen` |
+| `nginx_healthcheck_workers` | gauge | `workers` |
+| `nginx_healthcheck_worker_checks_total` | counter | `Ci` в `wN:Ci/Wi` |
+| `nginx_healthcheck_worker_walks_total` | counter | `Wi` |
+| `nginx_healthcheck_worker_probing` | gauge | `[p]` |
+| `nginx_healthcheck_worker_reconciling` | gauge | `[r]` |
+| `nginx_healthcheck_worker_pid` | gauge | pid слота |
+| `nginx_healthcheck_peer_down` | gauge | `down=` |
+| `nginx_healthcheck_peer_checking` | gauge | 1 при `checking(...)` |
+| `nginx_healthcheck_peer_owner_pid` | gauge | PID из `checking`, иначе 0 |
+| `nginx_healthcheck_peer_refs` | gauge | `refs` |
+| `nginx_healthcheck_peer_interval_milliseconds` | gauge | `int` |
+| `nginx_healthcheck_peer_jitter_milliseconds` | gauge | `jit` |
+| `nginx_healthcheck_peer_fall` / `peer_fails` | gauge | `f=cur/thr` |
+| `nginx_healthcheck_peer_rise` / `peer_passes` | gauge | `p=cur/thr` |
+| `nginx_healthcheck_peer_rt_milliseconds` | gauge | `rt=` (series нет, пока `rt=-`) |
+| `nginx_healthcheck_report_truncated` | gauge | 1, если peer-серии обрезаны |
+| `nginx_healthcheck_report_peers_omitted` | gauge | сколько объектов не попало в scrape |
+
+`used` / `free` — оценка по модели стоимости, не `slab.used`. Два подряд scrape (text и Prom) — два разных снимка: `checking` и `rt` могут разъехаться на один probe.
 
 ---
 
@@ -368,7 +451,7 @@ NGX_HEALTHCHECK_DEBUG=1 ./configure \
     --with-debug --with-stream --add-module=/path/to/ngx_healthcheck
 ```
 
-Если ASan валит feature-тест `./configure`: `ASAN_OPTIONS=detect_leaks=0:abort_on_error=0`. На запуске утечки на exit у nginx нормальны: `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1`. Нужны `libasan`/`libubsan` (или runtime clang).
+Если ASan валит feature-тест `./configure`: `ASAN_OPTIONS=detect_leaks=0:abort_on_error=0`. На запуске утечки на exit у nginx нормальны: `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1`. CI (`tests/test-ci-hc.sh`) при `detect_leaks=1` отбрасывает LSan cycle-pool (`ngx_palloc` из `ngx_init_cycle` / `ngx_conf_parse`, в том числе массивы `match`/`health_check`) и не зовёт `dump_nginx_crash`, если suite сам по себе прошёл. Нужны `libasan`/`libubsan` (или runtime clang).
 
 После смены режима - `make clean` и заново `./configure`. `-Werror` действует на весь nginx, собранный этим configure.
 
@@ -380,8 +463,7 @@ NGX_HEALTHCHECK_DEBUG=1 ./configure \
 
 ### Конфигурация и модель проверок
 
-- **Один `health_check` на upstream.**
-  При нескольких директивах для одного upstream используется только первая; остальные пишут `WARN` в error log и игнорируются. Нельзя одновременно повесить, например, HTTP- и gRPC-проверку на один upstream.
+- **Несколько `health_check` на один upstream** работают независимо (отдельный SHM-объект на пару peer×директива, ключ `(upstream, sockaddr, hc_id)`). Агрегация для балансировщика - OR. Идентичные директивы на тот же upstream отвергаются при загрузке конфига.
 
 - **На каждом reload создаётся новая SHM-зона** (размер зоны зависит от generation).
   Состояние peer'ов (down, rise/fall) после reload не сохраняется - все peer'ы стартуют заново (с учётом `mandatory`).
@@ -398,7 +480,10 @@ NGX_HEALTHCHECK_DEBUG=1 ./configure \
 - **Обычный HTTP healthcheck - только HTTP/1.1.**
   HTTP/2 используется лишь в gRPC-пути.
 
-- **Pure UDP (без `match`)** шлёт минимальный probe (`"HC"`) и ждёт любой ответ в пределах `timeout`.
+- **`keepalive_time` — HTTP/1.1 keep-alive только для `type=http|https`.**
+  Соединение паркуется после успешного ответа с `Content-Length` и переиспользуется следующей пробой того же worker'а, пока не истечёт `keepalive_time`. Мёртвый reuse один раз тихо переоткрывается в той же пробе. Chunked и ответы без CL / с `Connection: close` не паркуются. Пул процесс-локальный, на reload сносится.
+
+- **Pure UDP (без `match`)** шлёт `"nginx health check"` и ждёт любой ответ в пределах `timeout`.
   Тишина или закрытый порт -> DOWN. Это не проверка "порт слушает" в смысле TCP handshake: без ответа приложения UDP остаётся DOWN.
 
 - **Размер ответа ограничен ~256 KiB.**
@@ -417,8 +502,10 @@ NGX_HEALTHCHECK_DEBUG=1 ./configure \
 - **Нехватка slab-памяти на timer-node.**
   Peer может временно остаться без таймера; восстановление - на следующем reconcile.
 
-- **Отчёт `health_check_report` ограничен буфером ~64 KiB.**
-  При очень большом числе peer'ов список обрезается.
+- **Буфер text-отчёта ~64 KiB.**
+  При очень большом числе peer'ов список обрезается (`... truncated`).
+- **Буфер prometheus-отчёта до ~1 MiB** (растёт с числом peer'ов, не меньше 64 KiB).
+  Обрезка не ломает exposition: оставшиеся peer-серии просто не выводятся, в конце `nginx_healthcheck_report_truncated` / `report_peers_omitted`.
 
 ### Прочее
 
@@ -448,7 +535,7 @@ NGX_HEALTHCHECK_DEBUG=1 ./configure \
 
 | Префикс | Что проверяется |
 |---------|-----------------|
-| **H** | HTTP match: status (код/диапазон/отрицание), header (= / != / ~ / !~ / present / absent), body |
+| **H** | HTTP match: status (код/диапазон/отрицание), header (= / != / ~ / !~ / present / absent; отсутствие для =/!=/~/!~/present -> DOWN), body |
 | **G** | gRPC / gRPCS health probes (статус SERVING) |
 | **S** | STREAM match: tcp / tls / udp, `send` + `expect` (= / != / ~ / !~) |
 | **M** | флаг `mandatory` (peer стартует down) |
@@ -463,7 +550,8 @@ NGX_HEALTHCHECK_DEBUG=1 ./configure \
 | **J** | `jitter=` (значение видно в SHM-отчёте) |
 | **CO** | pure TCP/UDP (без `match`): TCP open/closed; UDP probe+reply / silence |
 | **T** | `timeout=` (единый таймаут probe; smoke - peer остаётся UP) |
-| **X** | несколько `health_check` на один upstream: используется первый, в error log - `ignoring subsequent` |
+| **X** | multi-HC: X01–X04 плюс X05 mandatory на 2-й; X06 разные interval; X07 HTTP+gRPC; X08 keepalive uri; X09 STREAM fail-any; X10 дубликат |
+| **K** | `keepalive_time=` для HTTP/HTTPS: reuse (мало accept/handshake при многих request), close-path без флага, сервер `Connection: close` |
 
 Проверки идут двумя способами:
 * через клиентский запрос к location/server (curl / nc) - ожидается 2xx или 502/503;
@@ -479,6 +567,7 @@ Runner также следит за живостью nginx (master/worker) и н
 Требования: `python3`, `curl`, `nc`, дерево исходников nginx (`auto/configure`), компилятор с libasan/libubsan/libtsan при сборке asan/tsan.
 
 Четыре режима сборки: `release`, `debug`, `asan`, `tsan`.
+На gcc в `debug` / `asan` / `tsan` после `configure` в Makefile добавляется `-fanalyzer` только на `ngx_healthcheck_*.o` (не на ядро nginx; не в `release`; clang пропускается).
 Два режима запуска на уже собранный `--build-nginx`: `conformance` (сценарии `test-run-hc.sh` + `test-*.conf`) и `stress` (`nginx.stress.conf` как есть).
 В `release` нет `NGX_HEALTHCHECK_STRESS` - доступен только conformance.
 
@@ -525,3 +614,5 @@ NGINX_BIN=../../build.ci/release/nginx ./test-run-hc.sh
 | `BACK_SERVER_QUIET` | `1` | `0` - показывать stdout/stderr backend'а |
 
 В конце выводится сводка вида `Results: N passed, M failed`. При любом fail скрипт завершается с кодом 1.
+
+> **Сборка:** после изменений в `ngx_healthcheck_conf.h` (новые поля в структурах HC, например `timeout`) нужна **полная** пересборка обоих модулей. Иначе возможны смещения полей (`mandatory`, `passes`, ...) и ложные падения тестов вроде M01.
