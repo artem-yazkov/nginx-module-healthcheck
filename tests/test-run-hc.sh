@@ -1309,11 +1309,12 @@ elif [[ "$p05_ok" == "1" ]]; then
     log_fail "P05 size_bytes not a positive integer: '$p05_sz'"
 fi
 
-# P06: worker metrics
-if prom_has_type "$p02_prom" nginx_healthcheck_worker_checks_total counter \
-   && prom_has_type "$p02_prom" nginx_healthcheck_worker_walks_total counter \
-   && prom_has_type "$p02_prom" nginx_healthcheck_worker_probing gauge \
-   && prom_has_type "$p02_prom" nginx_healthcheck_worker_reconciling gauge; then
+# P06: worker metrics (grep the scrape file; echo|grep -E '$' on a
+# large body is a common false miss)
+if grep -qF '# TYPE nginx_healthcheck_worker_checks_total counter' "$P02_PROM_FILE" \
+   && grep -qF '# TYPE nginx_healthcheck_worker_walks_total counter' "$P02_PROM_FILE" \
+   && grep -qF '# TYPE nginx_healthcheck_worker_probing gauge' "$P02_PROM_FILE" \
+   && grep -qF '# TYPE nginx_healthcheck_worker_reconciling gauge' "$P02_PROM_FILE"; then
     log_ok "P06 worker TYPE lines (counter/gauge)"
 else
     log_fail "P06 missing worker TYPE lines"
